@@ -99,7 +99,7 @@ def test_rollout_loss_batches_once_and_preserves_window_parameter_weighting(
         [(1.2 * states[0].detach()).unsqueeze(-1),
          (0.8 * states[1].detach()).unsqueeze(-1)] for states in latent_states
     ]
-    actual = trainer_type._sampled_rollout_losses(
+    actual = trainer_type._rollout_losses(
         harness, latent_states, FOM_targets, grids,
         [grid.cpu().numpy() for grid in grids], _Decoder(), 0.4, device)
 

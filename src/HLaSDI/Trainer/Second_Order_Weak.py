@@ -240,14 +240,6 @@ class Second_Order_Weak(Second_Order_Rollout):
             for i in range(n_train)
         ];
 
-        # IC rollout setup
-        if(self.loss_weights['IC_rollout'] > 0 and p_IC_rollout > 0):
-            timer : float = time.perf_counter();
-
-            t_Grid_IC_rollout, n_IC_rollout_frames, U_IC_Rollout_Targets = self._IC_rollout_setup(  t            = t_Train_device, 
-                                                                                                    p_IC_rollout = p_IC_rollout);
-            self._cache_metric("time/IC_Rollout/Setup", time.perf_counter() - timer);
-
         # -----------------------------------------------------------------------------------------
         # Run the iterations!
 
@@ -291,19 +283,9 @@ class Second_Order_Weak(Second_Order_Rollout):
             # NOTE: Use epochs_in_round (not iter) to reset IC rollout progression each training round
 
             if(self.loss_weights['IC_rollout'] > 0 and epochs_in_round > 0 and ((epochs_in_round % self.IC_rollout_update_freq) == 0)):
-                timer : float = time.perf_counter();
-
-                # Recalculate p_IC_rollout based on progress within current round
-                p_IC_rollout   = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(epochs_in_round//self.IC_rollout_update_freq));
-
+                # Recalculate the proportion; the loss helper selects its own time prefixes.
+                p_IC_rollout = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(epochs_in_round//self.IC_rollout_update_freq));
                 LOGGER.info("p_IC_rollout is now %f (epoch %d/%d in current round)" % (p_IC_rollout, epochs_in_round, end_iter - start_iter));
-
-                # Setup IC rollout time grids and targets
-                if(p_IC_rollout > 0):
-                    t_Grid_IC_rollout, n_IC_rollout_frames, U_IC_Rollout_Targets = self._IC_rollout_setup(  t            = t_Train_device, 
-                                                                                                            p_IC_rollout = p_IC_rollout);
-                
-                self._cache_metric("time/IC_Rollout/Setup", time.perf_counter() - timer);
 
 
             # -------------------------------------------------------------------------------------
@@ -550,7 +532,7 @@ class Second_Order_Weak(Second_Order_Rollout):
 
                 # Keep sampling and loss weighting shared across the strong and weak trainers.
                 (loss_rollout_ROM_D, loss_rollout_ROM_V,
-                 loss_rollout_FOM_D, loss_rollout_FOM_V) = self._sampled_rollout_losses(
+                 loss_rollout_FOM_D, loss_rollout_FOM_V) = self._rollout_losses(
                     Latent_States=Latent_States,
                     U_Train_device=U_Train_device,
                     t_Train_device=t_Train_device,
@@ -576,76 +558,15 @@ class Second_Order_Weak(Second_Order_Rollout):
                 timer : float = time.perf_counter();
                 LOGGER.debug("IC Rollout Loss (Autoencoder_Pair) - start");
 
-                # Cycle through the training examples for IC rollout
-                for i in range(n_train):
-                    # Fetch the FOM initial conditions for this combination of parameters
-                    param_i           : numpy.ndarray             = self.param_space.train_space[i, :];
-                    FOM_IC_i          : list[numpy.ndarray]       = self.physics.initial_condition(param_i);
-                    
-                    # Convert to tensors and reshape for encoding
-                    D_IC_i            : torch.Tensor              = torch.tensor(FOM_IC_i[0], dtype = torch.float32, device = device).reshape((1,) + FOM_IC_i[0].shape);
-                    V_IC_i            : torch.Tensor              = torch.tensor(FOM_IC_i[1], dtype = torch.float32, device = device).reshape((1,) + FOM_IC_i[1].shape);
-                    if self.has_normalization():
-                        D_IC_i = self.normalize(D_IC_i, 0);
-                        V_IC_i = self.normalize(V_IC_i, 1);
-                    
-                    # Encode the FOM initial conditions
-                    Z_D_IC_i, Z_V_IC_i = encoder_decoder_device.Encode(D_IC_i, V_IC_i);
-                    Z_D_IC_i = Z_D_IC_i.reshape(-1);
-                    Z_V_IC_i = Z_V_IC_i.reshape(-1);
-                    
-                    # Simulate the latent dynamics forward in time
-                    with self._profile_region("HLaSDI/IC_rollout_loss/simulate"):
-                        Z_IC_Rollout_i    : list[list[torch.Tensor]]  = self.latent_dynamics.simulate(  
-                            IC          = [[Z_D_IC_i, Z_V_IC_i]],
-                            t_Grid      = [t_Grid_IC_rollout[i]],
-                            params      = param_i.reshape(1, -1),
-                            time_domain = [t_Train_np[i]]);
-                    
-                    # Extract the predicted trajectory
-                    Z_D_IC_Predict_i  : torch.Tensor              = Z_IC_Rollout_i[0][0];  # shape = (n_t_IC_rollout[i], n_z)
-                    Z_V_IC_Predict_i  : torch.Tensor              = Z_IC_Rollout_i[0][1];  # shape = (n_t_IC_rollout[i], n_z)
+                (loss_IC_rollout_Z_D, loss_IC_rollout_Z_V,
+                 loss_IC_rollout_D, loss_IC_rollout_V) = self._IC_rollout_losses(
+                    U_Train_device=U_Train_device,
+                    t_Train_device=t_Train_device,
+                    t_Train_np=t_Train_np,
+                    encoder_decoder_device=encoder_decoder_device,
+                    p_IC_rollout=p_IC_rollout,
+                    device=device);
 
-                    # Decode the predicted trajectory to get FOM predictions
-                    with self._profile_region("HLaSDI/IC_rollout_loss/decode"):
-                        D_IC_Predict_i, V_IC_Predict_i = encoder_decoder_device.Decode(Z_D_IC_Predict_i, Z_V_IC_Predict_i);
-                    
-                    # Get the corresponding FOM targets
-                    U_IC_Target_i     : list[torch.Tensor]        = U_IC_Rollout_Targets[i];
-                    D_IC_Target_i     : torch.Tensor              = U_IC_Target_i[0];  # shape = (n_t_IC_rollout[i], physics.Frame_Shape)
-                    V_IC_Target_i     : torch.Tensor              = U_IC_Target_i[1];  # shape = (n_t_IC_rollout[i], physics.Frame_Shape)
-
-                    # Encode the FOM targets for latent space comparison
-                    Z_D_IC_Target_i, Z_V_IC_Target_i = encoder_decoder_device.Encode(D_IC_Target_i, V_IC_Target_i);
-
-                    # Compute differences once
-                    diff_Z_D = Z_D_IC_Target_i - Z_D_IC_Predict_i;
-                    diff_Z_V = Z_V_IC_Target_i - Z_V_IC_Predict_i;
-                    diff_D = (D_IC_Target_i - D_IC_Predict_i);
-                    diff_V = (V_IC_Target_i - V_IC_Predict_i);
-                    
-                    # Compute losses from normalized differences
-                    if(self.loss_types['IC_rollout'] == "MSE"):
-                        IC_rollout_Z_D_loss_ith_param = torch.mean(diff_Z_D**2);
-                        IC_rollout_Z_V_loss_ith_param = torch.mean(diff_Z_V**2);
-                        IC_rollout_D_loss_ith_param = torch.mean(diff_D**2);
-                        IC_rollout_V_loss_ith_param = torch.mean(diff_V**2);
-                    elif(self.loss_types['IC_rollout'] == "MAE"):
-                        IC_rollout_Z_D_loss_ith_param = torch.mean(torch.abs(diff_Z_D));
-                        IC_rollout_Z_V_loss_ith_param = torch.mean(torch.abs(diff_Z_V));
-                        IC_rollout_D_loss_ith_param = torch.mean(torch.abs(diff_D));
-                        IC_rollout_V_loss_ith_param = torch.mean(torch.abs(diff_V));
-                    else:
-                        IC_rollout_Z_D_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                        IC_rollout_Z_V_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                        IC_rollout_D_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                        IC_rollout_V_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                    
-                    loss_IC_rollout_Z_D  += IC_rollout_Z_D_loss_ith_param;
-                    loss_IC_rollout_Z_V  += IC_rollout_Z_V_loss_ith_param;
-                    loss_IC_rollout_D    += IC_rollout_D_loss_ith_param;
-                    loss_IC_rollout_V    += IC_rollout_V_loss_ith_param;
-                    
                 # Store total IC rollout loss.
                 self._cache_metric('loss/IC_rollout/Z_D/total', loss_IC_rollout_Z_D.detach());
                 self._cache_metric('loss/IC_rollout/Z_V/total', loss_IC_rollout_Z_V.detach());
