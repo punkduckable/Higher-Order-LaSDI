@@ -45,10 +45,15 @@ class _Dynamics:
 class _Decoder:
     """Decode latent vectors into frames with one extra spatial axis."""
 
+    def __init__(self) -> None:
+        """Record how many valid frames each decoder call receives."""
+        self.frame_counts: list[int] = []
+
     def Decode(
             self, displacement: torch.Tensor,
             velocity: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Apply two distinct affine maps to the valid predicted frames."""
+        self.frame_counts.append(displacement.shape[0])
         return (2.0 * displacement + 0.3).unsqueeze(-1), (-3.0 * velocity).unsqueeze(-1)
 
 
@@ -74,10 +79,12 @@ class _TrainerHarness:
 
 @pytest.mark.parametrize("trainer_type", [Second_Order_Rollout, Second_Order_Weak])
 @pytest.mark.parametrize("loss_type", ["MSE", "MAE"])
+@pytest.mark.parametrize("empty_parameter_position", [None, 0, 1, 2])
 @pytest.mark.parametrize("device", ["cpu", pytest.param(
     "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))])
 def test_rollout_loss_batches_once_and_preserves_window_parameter_weighting(
-        trainer_type: type[Second_Order_Rollout], loss_type: str, device: str,
+        trainer_type: type[Second_Order_Rollout], loss_type: str,
+        empty_parameter_position: int | None, device: str,
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Unequal window lengths/counts must not turn into a global frame mean."""
     def fixed_choice(rollable: numpy.ndarray, size: int, replace: bool) -> numpy.ndarray:
@@ -95,26 +102,39 @@ def test_rollout_loss_batches_once_and_preserves_window_parameter_weighting(
         [torch.tensor([[0.9, 0.2], [0.1, 0.5], [0.4, 0.7]], device=device, requires_grad=True),
          torch.tensor([[0.4, 0.3], [0.6, 0.2], [0.8, 0.1]], device=device, requires_grad=True)],
     ]
+    if empty_parameter_position is not None:
+        # Insert a parameter with no rollable windows before, between, or after valid ones.
+        # This checks that zero counts do not shift the consecutive window slices.
+        grids.insert(empty_parameter_position, torch.tensor([0.0], device=device))
+        latent_states.insert(empty_parameter_position, [
+            torch.tensor([[0.5, 0.8]], device=device, requires_grad=True),
+            torch.tensor([[0.6, 0.2]], device=device, requires_grad=True),
+        ])
+        harness.param_space.train_space = numpy.insert(
+            harness.param_space.train_space, empty_parameter_position, [0.9], axis=0)
     FOM_targets = [
         [(1.2 * states[0].detach()).unsqueeze(-1),
          (0.8 * states[1].detach()).unsqueeze(-1)] for states in latent_states
     ]
+    decoder = _Decoder()
     actual = trainer_type._rollout_losses(
         harness, latent_states, FOM_targets, grids,
-        [grid.cpu().numpy() for grid in grids], _Decoder(), 0.4, device)
+        [grid.cpu().numpy() for grid in grids], decoder, 0.4, device)
 
     assert len(harness.latent_dynamics.calls) == 1
+    assert decoder.frame_counts == [7]
     call = harness.latent_dynamics.calls[0]
     assert [len(grid) for grid in call["t_Grid"]] == [3, 2, 2]
     assert harness.metrics["rollout/batch_size"] == 3
     assert harness.metrics["rollout/padding_efficiency"] == pytest.approx(7 / 9)
 
     # Independent nested-loop reduction: mean over each whole window, mean
-    # those windows within a parameter, then sum the two parameter losses.
-    expected_per_parameter: list[list[list[torch.Tensor]]] = [[], []]
+    # those windows within a parameter, then sum parameters with nonempty groups.
+    expected_per_parameter: list[list[list[torch.Tensor]]] = [[] for _ in latent_states]
     predictions = harness.latent_dynamics.simulate(**call)
     for grid, parameter, prediction in zip(call["t_Grid"], call["params"], predictions):
-        parameter_index = 0 if parameter[0] == harness.param_space.train_space[0, 0] else 1
+        parameter_index = int(numpy.flatnonzero(numpy.all(
+            harness.param_space.train_space == parameter, axis=1))[0])
         grid_values = numpy.asarray(grid) if isinstance(grid, numpy.ndarray) else grid.cpu().numpy()
         start = int(numpy.where(grids[parameter_index].cpu().numpy() == grid_values[0])[0][0])
         end = start + len(grid)
@@ -134,10 +154,48 @@ def test_rollout_loss_batches_once_and_preserves_window_parameter_weighting(
         expected_per_parameter[parameter_index].append(window_losses)
     expected = [
         sum(sum(windows[j] for windows in group) / len(group)
-            for group in expected_per_parameter) for j in range(4)
+            for group in expected_per_parameter if group) for j in range(4)
     ]
     for result, reference in zip(actual, expected):
         torch.testing.assert_close(result, reference, rtol=1.0e-6, atol=1.0e-7)
+    states: list[torch.Tensor] = [state for pair in latent_states for state in pair]
+    reference_gradients: tuple[torch.Tensor | None, ...] = torch.autograd.grad(
+        sum(expected), states, retain_graph=True, allow_unused=True)
     sum(actual).backward()
-    assert all(state.grad is not None and torch.isfinite(state.grad).all()
-               for pair in latent_states for state in pair)
+    for state, reference_gradient in zip(states, reference_gradients):
+        if reference_gradient is None:
+            assert state.grad is None
+        else:
+            assert state.grad is not None and torch.isfinite(state.grad).all()
+            torch.testing.assert_close(state.grad, reference_gradient, rtol=1.0e-6, atol=1.0e-7)
+
+
+@pytest.mark.parametrize("trainer_type", [Second_Order_Rollout, Second_Order_Weak])
+@pytest.mark.parametrize("empty_kind", ["single_frame", "zero_rollouts"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param(
+    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))])
+def test_rollout_loss_skips_simulation_and_decoding_when_all_windows_are_empty(
+        trainer_type: type[Second_Order_Rollout], empty_kind: str, device: str) -> None:
+    """Return zero losses instead of taking means of empty parameter groups."""
+    harness = _TrainerHarness("MSE")
+    grids: list[torch.Tensor] = [torch.tensor([0.0, 0.2, 1.0], device=device) for _ in range(2)]
+    if empty_kind == "single_frame":
+        grids = [grid[:1] for grid in grids]
+    else:
+        harness.n_rollouts = 0
+    states: list[list[torch.Tensor]] = [
+        [torch.full((grid.shape[0], 2), value, device=device, requires_grad=True)
+         for value in (0.5, 0.8)] for grid in grids]
+    targets: list[list[torch.Tensor]] = [
+        [state.detach().unsqueeze(-1) for state in pair] for pair in states]
+    decoder = _Decoder()
+
+    losses: tuple[torch.Tensor, ...] = trainer_type._rollout_losses(
+        harness, states, targets, grids, [grid.cpu().numpy() for grid in grids],
+        decoder, 0.4, device)
+
+    assert harness.latent_dynamics.calls == []
+    assert decoder.frame_counts == []
+    assert harness.metrics["rollout/batch_size"] == 0
+    for loss in losses:
+        torch.testing.assert_close(loss, torch.zeros(1, device=device), rtol=0.0, atol=0.0)

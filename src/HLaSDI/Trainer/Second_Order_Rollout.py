@@ -233,14 +233,13 @@ class Second_Order_Rollout(Trainer):
         """
 
         # -----------------------------------------------------------------------------------------
-        # Select rollout windows for each parameter. . 
+        # Select rollout windows for each parameter.
 
         n_train                 : int                                   = len(Latent_States);
         initial_conditions      : list[list[torch.Tensor]]              = []; # [Z_D(start), Z_V(start)] per window.
         time_windows            : list[numpy.ndarray | torch.Tensor]    = []; # Absolute times from start through end, inclusive.
         reference_domains       : list[numpy.ndarray | torch.Tensor]    = []; # Full grids, not cropped window grids.
         parameter_rows          : list[numpy.ndarray]                   = []; # Repeated parameter row for each sampled window.
-        parameter_indices       : list[int]                             = []; # Training-parameter index for each window.
         lengths                 : list[int]                             = []; # Number of valid frames per window.
         target_Z_D              : list[torch.Tensor]                    = []; # Entry b has shape [lengths[b], n_z].
         target_Z_V              : list[torch.Tensor]                    = []; # Entry b has shape [lengths[b], n_z].
@@ -298,7 +297,6 @@ class Second_Order_Rollout(Trainer):
                     # Fetch initial conditions, parameter values.
                     initial_conditions.append([Z_D_i[k_int, :], Z_V_i[k_int, :]]);
                     parameter_rows.append(self.param_space.train_space[i, :]);
-                    parameter_indices.append(i);
                     lengths.append(end - k_int);
 
                     # Record target latent, real states.
@@ -338,7 +336,7 @@ class Second_Order_Rollout(Trainer):
         for prediction, length in zip(predictions, lengths):
             assert prediction[0].shape[0] == prediction[1].shape[0] == length;
 
-        # Stack predictions along their 0 axis so that we only need to execute a single decode.
+        # Stack rollouts along their 0 axis so that we only need to execute a single decode.
         Z_D_pred : torch.Tensor = torch.cat([prediction[0] for prediction in predictions], dim = 0); # [N, n_z]
         Z_V_pred : torch.Tensor = torch.cat([prediction[1] for prediction in predictions], dim = 0); # [N, n_z]
         with self._profile_region("HLaSDI/rollout_loss/decode"):
@@ -367,7 +365,10 @@ class Second_Order_Rollout(Trainer):
                 Z_D_tgt - Z_D_pred, Z_V_tgt - Z_V_pred,
                 D_pred - D_tgt, V_pred - V_tgt);
 
-            # Determine how to evaluate differences
+            # Reduce the differences along the features dimension. If we are using MSE loss, then
+            # for each difference, we need to square (by component), then mean the result (across
+            # the features). dimension 0 corresponds to time, 1 to features, so the mean is across 
+            # the 1 dimension. MAE is similar, but with abs value in place of square.
             if self.loss_types['rollout'] == "MSE":
                 frame_errors : torch.Tensor = torch.stack([
                     difference.square().reshape(total_frames, -1).mean(dim=1)
@@ -379,40 +380,36 @@ class Second_Order_Rollout(Trainer):
             else:
                 raise ValueError("Invalid rollout loss type: %s" % self.loss_types['rollout']);
 
-            # First compute a mean loss for EACH window. The frames were concatenated in window 
-            # order above. `window_index` tells us which window each row of the errors belong to.
-            length_tensor   : torch.Tensor = torch.tensor(lengths, dtype=torch.long, device=device); # [B]
-            window_index    : torch.Tensor = torch.repeat_interleave(
-                torch.arange(n_windows, device=device), length_tensor,
-                output_size=total_frames);                           # [N]
+            # Each row of frame_errors contains four errors, already averaged over features.
+            # Earlier, we stacked the rollouts in window order. To get the mean loss for each
+            # rollout, we split the frame_errors rows using each window's frame count, then
+            # average over its frames. Each window contributes one mean, so a longer window does 
+            # not receive more weight than a shorter window.
+            window_means : torch.Tensor = torch.stack([
+                errors.mean(dim=0)
+                for errors in frame_errors.split(lengths, dim=0)]);  # [B, 4]
 
-            # Find sum of error for each rollout window.
-            # index_add puts each row of frame_errors into the row of window_sums selected by 
-            # window_index. Thus window_sums[b, c] is the sum of frame errors for window b and 
-            # loss component c.
-            window_sums     : torch.Tensor = torch.zeros(
-                (n_windows, 4), dtype=frame_errors.dtype, device=device).index_add(
-                    0, window_index, frame_errors);                  # [B, 4]
-
-            # Compute mean error for each rollout window.
-            # Divide each window's sum by its own frame count. Every window now contributes one 
-            # mean, regardless of how many frames it contains.
-            window_means    : torch.Tensor = window_sums / length_tensor[:, None]; # [B, 4]
-
-            # Sum mean rollout by each parameter
-            # index_add sums the window means into one row per training parameter.
-            parameter_index : torch.Tensor = torch.tensor(parameter_indices, dtype=torch.long, device=device); # [B]
-            parameter_sums  : torch.Tensor = torch.zeros(
-                (n_train, 4), dtype=frame_errors.dtype, device=device).index_add(
-                    0, parameter_index, window_means);              # [n_train, 4]
-
-            # Find mean error per parameter; this is the loss.
-            # Divide by the number of rollouts for each parameter, then SUM the per-parameter 
-            # means. A parameter with no windows has a zero sum; clamping its divisor to one 
-            # keeps that contribution at zero.
-            counts : torch.Tensor = torch.tensor(
-                rollouts_per_parameter, dtype=frame_errors.dtype, device=device).clamp_min(1); # [n_train]
-            losses : torch.Tensor = (parameter_sums / counts[:, None]).sum(dim=0); # [4]
+            # Packing visits parameters in order and appends all windows for one parameter
+            # together. Its window means therefore occupy one consecutive slice. Average
+            # that slice, then SUM the means over parameters; do not average parameters or
+            # all frames together. A parameter with no windows contributes zero.
+            #
+            # lengths and rollouts_per_parameter are Python lists of integers. The offsets
+            # are also Python integers, so the loop does not read CUDA tensor values.
+            # mean and addition stay on the tensor device and retain gradients;
+            # no GPU-to-CPU synchronization is needed.
+            losses : torch.Tensor = frame_errors.new_zeros(4);
+            offset : int = 0;
+            for count in rollouts_per_parameter:
+                # Find the end of this parameter's window slice in window_means.
+                parameter_end : int = offset + count;
+                if count > 0:
+                    # Compute loss for this parameter.
+                    parameter_mean : torch.Tensor = window_means[offset:parameter_end].mean(dim=0); # [4]
+                    losses = losses + parameter_mean;
+                
+                # Update the offset for the next parameter.
+                offset = parameter_end;
 
         # All done :) 
         return losses[0], losses[1], losses[2], losses[3];
