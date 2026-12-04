@@ -428,14 +428,17 @@ class Second_Order_Rollout(Trainer):
         conditions.
 
         The method begins by selecting the portion of each time-grid corresponding to the
-        current p_IC_rollout proportion. It then encodes the physics initial conditions,
-        simulates the corresponding latent ODEs, and then decodes the resulting predicted
-        trajectories one parameter at a time.
+        current p_IC_rollout proportion. It encodes all physics initial conditions in one
+        batch, makes one simulation call, then decodes only valid predicted frames in one
+        batch. SOME and SOME_weak use the fast batched RK4 path on CUDA; CPU uses scalar RK4.
+        The latent dynamics owns padding and returns valid frames only.
 
         We compute each loss by taking the mean over the parameter's valid frames and
         features, then sum these means over parameters. To ensure the losses are differentiable
         functions of the LD coefficients and encoder/decoder parameters, we keep gradients through
         both prediction and target encodings.
+        Encoder and decoder operations must act on each frame independently, as in the
+        library's current autoencoders. No encoded states are cached between epochs.
 
         -------------------------------------------------------------------------------------------
         Arguments
@@ -494,93 +497,144 @@ class Second_Order_Rollout(Trainer):
         n_train : int = len(U_Train_device);
         assert len(t_Train_device) == len(t_Train_np) == n_train;
 
-        # Loop through the combinations of training parameters.
-        loss_ROM_D : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-        loss_ROM_V : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-        loss_FOM_D : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-        loss_FOM_V : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-        for i in range(n_train):
-            # -------------------------------------------------------------------------------------
-            # Fetch, encode FOM ICs
+        # -----------------------------------------------------------------------------------------
+        # Pack one IC rollout for each training parameter.
 
+        zero : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
+        self._cache_metric("IC_rollout/batch_size", n_train);
+        if n_train == 0:
+            return zero, zero.clone(), zero.clone(), zero.clone();
 
-            with self._profile_region("HLaSDI/IC_rollout_loss/pack"):
+        FOM_IC_D          : list[numpy.ndarray]     = [];   # One raw displacement IC per parameter.
+        FOM_IC_V          : list[numpy.ndarray]     = [];   # One raw velocity IC per parameter.
+        time_windows      : list[torch.Tensor]      = [];   # Prefixes of the original time grids.
+        reference_domains : list[numpy.ndarray | torch.Tensor] = []; # Full grids for gate normalization.
+        parameter_rows    : list[numpy.ndarray]     = [];   # Parameter rows in the same order as the ICs.
+        lengths           : list[int]               = [];   # Valid frame count for each parameter.
+        target_D          : list[torch.Tensor]      = [];   # Unpadded displacement target views.
+        target_V          : list[torch.Tensor]      = [];   # Unpadded velocity target views.
+        use_device_grids  : bool                    = torch.device(device).type == "cuda";
 
-                # Determine the requested horizon for the i'th parameter combination.
-                # Round it to the grid dtype to match the original tensor comparison.
-                # Include timestamps equal to the cutoff; it need not be a grid timestamp.
-                t_i_np : numpy.ndarray  = t_Train_np[i];
+        with self._profile_region("HLaSDI/IC_rollout_loss/pack"):
+            for i in range(n_train):
+                # Use the requested horizon, rounded to the grid dtype. Include timestamps
+                # equal to the cutoff. A short horizon can contain only the initial frame.
+                t_i_np : numpy.ndarray  = t_Train_np[i];        # [n_t(i)]
                 t0     : float          = float(t_i_np[0]);
                 tf     : float          = float(t_i_np[-1]);
                 cutoff : numpy.ndarray  = numpy.asarray(p_IC_rollout * (tf - t0) + t0, dtype = t_i_np.dtype);
                 length : int            = int(numpy.searchsorted(t_i_np, cutoff, side = "right"));
                 assert length > 0, "IC rollout produced 0 time steps";
 
-                # Fetch the times at which we need to simulate the i'th Latent dynamics, along
-                # with the corresponding FOM targets; do not clone grids or transfer targets again.
-                time_window : torch.Tensor  = t_Train_device[i][:length];
-                D_target    : torch.Tensor  = U_Train_device[i][0][:length];
-                V_target    : torch.Tensor  = U_Train_device[i][1][:length];
+                # Select existing device-data views. Keep full reference domains separate
+                # from prefixes so the curriculum does not change the gate's time scaling.
+                time_windows.append(t_Train_device[i][:length]);
+                reference_domains.append(t_Train_device[i] if use_device_grids else t_i_np);
+                target_D.append(U_Train_device[i][0][:length]);
+                target_V.append(U_Train_device[i][1][:length]);
+                lengths.append(length);
 
-                # Fetch the parameters, FOM ICs for the i'th combination of parameter values.
-                param_i     : numpy.ndarray         = self.param_space.train_space[i, :];
-                FOM_IC_i    : list[numpy.ndarray]   = self.physics.initial_condition(param_i);
-                D_IC        : torch.Tensor          = torch.tensor(FOM_IC_i[0], dtype = torch.float32, device = device).unsqueeze(0);
-                V_IC        : torch.Tensor          = torch.tensor(FOM_IC_i[1], dtype = torch.float32, device = device).unsqueeze(0);
+                # Obtain true physics ICs, not the first training frames.
+                param_i  : numpy.ndarray = self.param_space.train_space[i, :];
+                FOM_IC_i : list[numpy.ndarray] = self.physics.initial_condition(param_i);
+                parameter_rows.append(param_i);
+                FOM_IC_D.append(FOM_IC_i[0]);
+                FOM_IC_V.append(FOM_IC_i[1]);
 
-                # Normalize the FOM ICs
-                if self.has_normalization():
-                    D_IC = self.normalize(D_IC, 0);
-                    V_IC = self.normalize(V_IC, 1);
+            # Stack the D, V ICs to get a tensor holding the ICs for each parameter. 
+            D_IC : torch.Tensor = torch.tensor(numpy.stack(FOM_IC_D), dtype = torch.float32, device = device); # [B, *frame_shape]
+            V_IC : torch.Tensor = torch.tensor(numpy.stack(FOM_IC_V), dtype = torch.float32, device = device); # [B, *frame_shape]
+            
+            # Normalize the statcked FOM ICs
+            if self.has_normalization():
+                D_IC = self.normalize(D_IC, 0);
+                V_IC = self.normalize(V_IC, 1);
 
-            # Encode the FOM ICs to get the ROM ICs
-            with self._profile_region("HLaSDI/IC_rollout_loss/encode_IC"):
-                Z_D_IC, Z_V_IC = encoder_decoder_device.Encode(D_IC, V_IC);
+        total_frames : int = sum(lengths);
+        max_length   : int = max(lengths);
+        self._cache_metric("IC_rollout/min_frames", min(lengths));
+        self._cache_metric("IC_rollout/mean_frames", total_frames / n_train);
+        self._cache_metric("IC_rollout/max_frames", max_length);
+        self._cache_metric("IC_rollout/T_max", max_length);
+        self._cache_metric("IC_rollout/padding_efficiency", total_frames / (n_train * max_length));
 
-            # -------------------------------------------------------------------------------------
-            # Solve latent dynamics
+        # -----------------------------------------------------------------------------------------
+        # Solve latent dynamics for all parameter trajectories with one simulate call
 
-            # Simulate the latent dynamics for the i'th combination of parameter values
-            # over the selected time_window.
-            with self._profile_region("HLaSDI/IC_rollout_loss/simulate"):
-                prediction : list[list[torch.Tensor]] = self.latent_dynamics.simulate(
-                    IC          = [[Z_D_IC.reshape(-1), Z_V_IC.reshape(-1)]],
-                    t_Grid      = [time_window],
-                    params      = param_i.reshape(1, -1),
-                    time_domain = [t_Train_np[i]]);
-            Z_D_predict, Z_V_predict = prediction[0];
+        # Encode the FOM ICs to get the ROM ICs
+        with self._profile_region("HLaSDI/IC_rollout_loss/encode_IC"):
+            Z_D_IC, Z_V_IC = encoder_decoder_device.Encode(D_IC, V_IC); # [B, n_z]
+        
+        # Repackage the ICs; one list item per parameter value. 
+        initial_conditions : list[list[torch.Tensor]] = [
+            [Z_D_IC[i], Z_V_IC[i]] for i in range(n_train)];
 
-            # -------------------------------------------------------------------------------------
-            # Compute losses
+        # Simulate latent dynamics for all ICs.
+        with self._profile_region("HLaSDI/IC_rollout_loss/simulate"):
+            predictions : list[list[torch.Tensor]] = self.latent_dynamics.simulate(
+                IC          = initial_conditions,
+                t_Grid      = time_windows,
+                params      = numpy.stack(parameter_rows),
+                time_domain = reference_domains);
+        assert len(predictions) == n_train;
+        for prediction, length in zip(predictions, lengths):
+            assert prediction[0].shape[0] == prediction[1].shape[0] == length;
 
-            # Decode predictions
-            with self._profile_region("HLaSDI/IC_rollout_loss/decode"):
-                D_predict, V_predict = encoder_decoder_device.Decode(Z_D_predict, Z_V_predict);
+        # Concatenate the simulated frames (for each parameter combination) so that we can execute
+        # # a single decode. 
+        Z_D_predict : torch.Tensor = torch.cat([prediction[0] for prediction in predictions], dim = 0); # [N, n_z]
+        Z_V_predict : torch.Tensor = torch.cat([prediction[1] for prediction in predictions], dim = 0); # [N, n_z]
+        
+        # Decode the concatenated, simulated frames.
+        with self._profile_region("HLaSDI/IC_rollout_loss/decode"):
+            D_predict, V_predict = encoder_decoder_device.Decode(Z_D_predict, Z_V_predict);
+        assert D_predict.shape[0] == V_predict.shape[0] == total_frames;
 
-            # Encode targets
-            with self._profile_region("HLaSDI/IC_rollout_loss/encode_targets"):
-                Z_D_target, Z_V_target = encoder_decoder_device.Encode(D_target, V_target);
+        # Concatenate the targets as well (using the same ordeR).
+        D_target : torch.Tensor = torch.cat(target_D, dim = 0); # [N, *frame_shape]
+        V_target : torch.Tensor = torch.cat(target_V, dim = 0); # [N, *frame_shape]
 
-            with self._profile_region("HLaSDI/IC_rollout_loss/loss"):
-                diff_Z_D : torch.Tensor = Z_D_target - Z_D_predict;
-                diff_Z_V : torch.Tensor = Z_V_target - Z_V_predict;
-                diff_D   : torch.Tensor = D_target - D_predict;
-                diff_V   : torch.Tensor = V_target - V_predict;
+        # Encode the concatenated targets.
+        with self._profile_region("HLaSDI/IC_rollout_loss/encode_targets"):
+            Z_D_target, Z_V_target = encoder_decoder_device.Encode(D_target, V_target);
 
-                # Sum per-parameter means, not a global mean over all valid frames.
-                if self.loss_types['IC_rollout'] == "MSE":
-                    loss_ROM_D += torch.mean(diff_Z_D**2);
-                    loss_ROM_V += torch.mean(diff_Z_V**2);
-                    loss_FOM_D += torch.mean(diff_D**2);
-                    loss_FOM_V += torch.mean(diff_V**2);
-                elif self.loss_types['IC_rollout'] == "MAE":
-                    loss_ROM_D += torch.mean(torch.abs(diff_Z_D));
-                    loss_ROM_V += torch.mean(torch.abs(diff_Z_V));
-                    loss_FOM_D += torch.mean(torch.abs(diff_D));
-                    loss_FOM_V += torch.mean(torch.abs(diff_V));
+        # -----------------------------------------------------------------------------------------
+        # Compute the four losses: mean each parameter's frames/features, then sum parameters.
 
-        # All done :)
-        return loss_ROM_D, loss_ROM_V, loss_FOM_D, loss_FOM_V;
+        with self._profile_region("HLaSDI/IC_rollout_loss/loss"):
+            # First, compute differences between targets, predictions... store them in a tuple
+            differences : tuple[torch.Tensor, ...] = (
+                Z_D_target - Z_D_predict, Z_V_target - Z_V_predict,
+                D_target - D_predict, V_target - V_predict);
+
+            # Reduce the differences along the features dimension. If we are using MSE loss, then
+            # for each difference, we need to square (by component), then mean the result (across
+            # the features). dimension 0 corresponds to time, 1 to features, so the mean is across 
+            # the 1 dimension. MAE is similar, but with abs value in place of square.
+            if self.loss_types['IC_rollout'] == "MSE":
+                frame_errors : torch.Tensor = torch.stack([
+                    difference.square().reshape(total_frames, -1).mean(dim=1)
+                    for difference in differences], dim=1); # [N, 4]
+            elif self.loss_types['IC_rollout'] == "MAE":
+                frame_errors = torch.stack([
+                    difference.abs().reshape(total_frames, -1).mean(dim=1)
+                    for difference in differences], dim=1); # [N, 4]
+            else:
+                return zero, zero.clone(), zero.clone(), zero.clone();
+
+            # Recover the per-frame MSE or MAE error for each parameter. We do this as follows: For
+            # each parameter, extract the slice of frame_errors corresponding to that parameter 
+            # value. Then, average the losses in this slice to get the parameter's loss 
+            # contribution.
+            parameter_means : torch.Tensor = torch.stack([
+                errors.mean(dim=0)
+                for errors in frame_errors.split(lengths, dim=0)]); # [B, 4]
+
+            # Finally, SUM the per-parameter means so longer trajectories do not gain extra weight. 
+            losses : torch.Tensor = parameter_means.sum(dim=0);      # [4]
+
+        # Return losses tensors with shape [1]; this pleases the loss callers. 
+        return losses[0:1], losses[1:2], losses[2:3], losses[3:4];
 
 
 

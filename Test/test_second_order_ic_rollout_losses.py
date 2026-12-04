@@ -12,7 +12,9 @@ import torch
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.append(SRC)
 
+from HLaSDI.LatentDynamics import SOME, SOME_weak
 from HLaSDI.LatentDynamics.LatentDynamics import LD_Loss_Container
+from HLaSDI.Schemas import SOMELatentDynamicsConfig, WeakSOMELatentDynamicsConfig
 from HLaSDI.Trainer.Second_Order_Rollout import Second_Order_Rollout
 from HLaSDI.Trainer.Second_Order_Weak import Second_Order_Weak
 
@@ -64,14 +66,16 @@ class _Dynamics(torch.nn.Module):
 
     def simulate(
             self, IC: list[list[torch.Tensor]], t_Grid: list[torch.Tensor],
-            params: numpy.ndarray, time_domain: list[numpy.ndarray]) -> list[list[torch.Tensor]]:
+            params: numpy.ndarray, time_domain: list[numpy.ndarray | torch.Tensor]) -> list[list[torch.Tensor]]:
         """Use absolute time and the full reference domain in the prediction."""
         self.calls.append(dict(IC=IC, t_Grid=t_Grid, params=params, time_domain=time_domain))
         predictions: list[list[torch.Tensor]] = []
         for states, grid, domain, parameter in zip(IC, t_Grid, time_domain, params):
             state_grid: torch.Tensor = grid.to(dtype=states[0].dtype)
+            reference_grid: torch.Tensor = torch.as_tensor(
+                domain, dtype=states[0].dtype, device=states[0].device)
             elapsed: torch.Tensor = (state_grid - state_grid[0])[:, None]
-            tau: torch.Tensor = (state_grid - float(domain[0]))[:, None] / float(domain[-1] - domain[0])
+            tau: torch.Tensor = (state_grid - reference_grid[0])[:, None] / (reference_grid[-1] - reference_grid[0])
             predictions.append([
                 states[0][None, :] + self.scale * elapsed + tau * float(parameter[0]),
                 states[1][None, :] - self.scale * elapsed.square() + 0.2 * tau,
@@ -105,6 +109,7 @@ def _trainer(
     trainer.data_mean = [torch.tensor(1.2), torch.tensor(0.0)]
     trainer.data_std = [torch.tensor(2.0), torch.tensor(2.0)]
     trainer.config = SimpleNamespace(profiler_epoch=None)
+    trainer._metrics_cache = []
     return trainer
 
 
@@ -156,6 +161,38 @@ def _reference_losses(
     return losses
 
 
+def _some_model(weak: bool) -> SOME:
+    """Build small SOME experts with distinct coefficients and a time-dependent gate."""
+    data: dict[str, object] = {
+        "type": "some_w" if weak else "some", "trainable": True,
+        "loss_weights": {"LD": 1.0, "coef": 1.0, "diversity/D": 1.0,
+                         "diversity/V": 1.0, "tail/D": 1.0, "tail/V": 1.0},
+        "some": {
+            "n_experts_D": 2, "n_experts_V": 2, "n_active_D": 1, "n_active_V": 1,
+            "hidden_widths": [2], "activations": ["tanh"], "use_biases": True,
+            "coef_norm": "l2", "use_mask": True, "mask_threshold": 1.0e-3,
+            "first_mask_step": 100, "mask_update_freq": 100,
+        },
+    }
+    config: SOMELatentDynamicsConfig | WeakSOMELatentDynamicsConfig
+    if weak:
+        data["weak"] = {"test_func_type": "PC-poly", "test_func_width": 0.5, "overlap": 0.5}
+        config = WeakSOMELatentDynamicsConfig.model_validate(data)
+    else:
+        config = SOMELatentDynamicsConfig.model_validate(data)
+    model_type: type[SOME] = SOME_weak if weak else SOME
+    model: SOME = model_type(n_z=2, Uniform_t_Grid=False, n_p=1, config=config)
+    with torch.no_grad():
+        model.unmasked_K.copy_(torch.tensor([
+            [[-0.3, 0.08], [0.05, -0.25]], [[-0.2, -0.04], [0.03, -0.4]]]))
+        model.unmasked_C.copy_(torch.tensor([
+            [[-0.1, 0.02], [0.0, -0.15]], [[-0.2, 0.0], [-0.01, -0.08]]]))
+        model.unmasked_b.copy_(torch.tensor([[[0.03, -0.02]], [[-0.04, 0.05]]]))
+        for parameter in model.w.parameters():
+            parameter.uniform_(-0.2, 0.2)
+    return model
+
+
 @pytest.mark.parametrize("trainer_type", [Second_Order_Rollout, Second_Order_Weak])
 @pytest.mark.parametrize("loss_type", ["MSE", "MAE"])
 @pytest.mark.parametrize("normalize", [False, True])
@@ -177,20 +214,31 @@ def test_IC_rollout_losses_and_gradients_match_original_loop(
     expected: list[torch.Tensor] = _reference_losses(reference, reference_targets, grids, 0.4, device)
 
     calls: list[dict[str, object]] = trainer.latent_dynamics.calls
-    assert len(calls) == 2
-    assert [len(call["IC"]) for call in calls] == [1, 1]
-    assert [len(call["t_Grid"][0]) for call in calls] == [3, 1]
-    assert trainer.encoder_decoder.decode_sizes == [3, 1]
-    assert [D.shape[0] for D, _ in trainer.encoder_decoder.encode_inputs] == [1, 3, 1, 1]
-    for i, call in enumerate(calls):
-        numpy.testing.assert_array_equal(call["time_domain"][0], grids[i].cpu().numpy())
-        numpy.testing.assert_array_equal(call["params"], trainer.param_space.train_space[i:i + 1])
-        assert call["t_Grid"][0].data_ptr() == grids[i].data_ptr()
-        assert trainer.encoder_decoder.encode_inputs[2 * i + 1][0].data_ptr() == targets[i][0].data_ptr()
+    assert len(calls) == 1
+    call: dict[str, object] = calls[0]
+    assert len(call["IC"]) == 2
+    assert [len(grid) for grid in call["t_Grid"]] == [3, 1]
+    assert trainer.encoder_decoder.decode_sizes == [4]
+    assert [D.shape[0] for D, _ in trainer.encoder_decoder.encode_inputs] == [2, 4]
+    numpy.testing.assert_array_equal(call["params"], trainer.param_space.train_space)
+    for i, grid in enumerate(grids):
+        domain = call["time_domain"][i]
+        domain_values: numpy.ndarray = domain.cpu().numpy() if isinstance(domain, torch.Tensor) else domain
+        numpy.testing.assert_array_equal(domain_values, grid.cpu().numpy())
+        assert call["t_Grid"][i].data_ptr() == grid.data_ptr()
+        if device == "cuda":
+            assert domain is grid
         raw_IC: list[numpy.ndarray] = trainer.physics.initial_condition(trainer.param_space.train_space[i])
         for component in range(2):
             IC_target: torch.Tensor = trainer.normalize(torch.tensor(raw_IC[component], device=device).unsqueeze(0), component)
-            torch.testing.assert_close(trainer.encoder_decoder.encode_inputs[2 * i][component], IC_target)
+            torch.testing.assert_close(trainer.encoder_decoder.encode_inputs[0][component][i:i + 1], IC_target)
+    # The target encoder sees valid frames only, in exactly the prediction order.
+    for component in range(2):
+        packed_targets: torch.Tensor = torch.cat((targets[0][component][:3], targets[1][component][:1]))
+        torch.testing.assert_close(trainer.encoder_decoder.encode_inputs[1][component], packed_targets)
+    metrics: dict[str, float | int | torch.Tensor] = dict(trainer._metrics_cache)
+    assert metrics["IC_rollout/batch_size"] == 2
+    assert metrics["IC_rollout/padding_efficiency"] == pytest.approx(4 / 6)
 
     for result, baseline in zip(actual, expected):
         assert result.shape == (1,)
@@ -207,6 +255,69 @@ def test_IC_rollout_losses_and_gradients_match_original_loop(
 
 
 @pytest.mark.parametrize("trainer_type", [Second_Order_Rollout, Second_Order_Weak])
+@pytest.mark.parametrize("loss_type", ["MSE", "MAE"])
+@pytest.mark.parametrize("device", ["cpu", pytest.param(
+    "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))])
+def test_IC_rollout_some_matches_scalar_reference_and_dispatches_cuda_once(
+        trainer_type: type[Second_Order_Rollout], loss_type: str, device: str,
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check real SOME loss gradients and the CUDA batch with a one-frame trajectory."""
+    torch.manual_seed(17)
+    trainer: Second_Order_Rollout = _trainer(trainer_type, loss_type, True, device)
+    reference: Second_Order_Rollout = _trainer(trainer_type, loss_type, True, "cpu")
+    model: SOME = _some_model(trainer_type is Second_Order_Weak)
+    scalar: SOME = _some_model(trainer_type is Second_Order_Weak)
+    scalar.load(model.export())
+    model.move_parameters_to_device(device)
+    trainer.latent_dynamics = model
+    reference.latent_dynamics = scalar
+    stage_calls: list[int] = []
+    original_stages = model._precompute_affine_stage_coefficients
+
+    def counted_stages(*args: object, **kwargs: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Record each batched coefficient preparation before calling the real method."""
+        stage_calls.append(1)
+        return original_stages(*args, **kwargs)
+
+    monkeypatch.setattr(model, "_precompute_affine_stage_coefficients", counted_stages)
+    targets, grids = _training_data(trainer, device)
+    reference_targets: list[list[torch.Tensor]] = [
+        [target.detach().cpu().clone().requires_grad_() for target in pair] for pair in targets]
+    actual: tuple[torch.Tensor, ...] = trainer._IC_rollout_losses(
+        targets, grids, [grid.cpu().numpy() for grid in grids], trainer.encoder_decoder, 0.4, device)
+    expected: list[torch.Tensor] = _reference_losses(
+        reference, reference_targets, [grid.cpu() for grid in grids], 0.4, "cpu")
+
+    assert len(stage_calls) == (1 if device == "cuda" else 0)
+    assert trainer.encoder_decoder.decode_sizes == [4]
+    for result, baseline in zip(actual, expected):
+        torch.testing.assert_close(result.cpu(), baseline, rtol=3.0e-5, atol=3.0e-6)
+    inputs: list[torch.Tensor] = [*trainer.encoder_decoder.parameters(), *model.parameters(),
+                                 *(target for pair in targets for target in pair)]
+    reference_inputs: list[torch.Tensor] = [*reference.encoder_decoder.parameters(), *scalar.parameters(),
+                                           *(target for pair in reference_targets for target in pair)]
+    gradients: tuple[torch.Tensor, ...] = torch.autograd.grad(sum(actual), inputs)
+    reference_gradients: tuple[torch.Tensor, ...] = torch.autograd.grad(sum(expected), reference_inputs)
+    for gradient, baseline in zip(gradients, reference_gradients):
+        assert torch.isfinite(gradient).all()
+        torch.testing.assert_close(gradient.cpu(), baseline, rtol=5.0e-4, atol=5.0e-6)
+
+
+@pytest.mark.parametrize("trainer_type", [Second_Order_Rollout, Second_Order_Weak])
+def test_IC_rollout_empty_batch_skips_encoding_and_simulation(
+        trainer_type: type[Second_Order_Rollout]) -> None:
+    """An empty training batch contributes zero without encoding or solving."""
+    trainer: Second_Order_Rollout = _trainer(trainer_type, "MSE", False, "cpu")
+    losses: tuple[torch.Tensor, ...] = trainer._IC_rollout_losses(
+        [], [], [], trainer.encoder_decoder, 0.4, "cpu")
+    assert trainer.latent_dynamics.calls == []
+    assert trainer.encoder_decoder.encode_inputs == []
+    assert trainer.encoder_decoder.decode_sizes == []
+    for loss in losses:
+        torch.testing.assert_close(loss, torch.zeros(1), rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("trainer_type", [Second_Order_Rollout, Second_Order_Weak])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 @pytest.mark.parametrize("proportion", [0.0, 0.1, 0.4, 0.6, 1.0])
 def test_IC_rollout_selects_current_prefix_without_cached_setup(
@@ -219,8 +330,9 @@ def test_IC_rollout_selects_current_prefix_without_cached_setup(
                               trainer.encoder_decoder, proportion, "cpu")
     reference: Second_Order_Rollout = _trainer(trainer_type, "MSE", False, "cpu")
     _reference_losses(reference, targets, grids, proportion, "cpu")
-    for actual, expected in zip(trainer.latent_dynamics.calls, reference.latent_dynamics.calls):
-        torch.testing.assert_close(actual["t_Grid"][0], expected["t_Grid"][0])
+    assert len(trainer.latent_dynamics.calls) == 1
+    for grid, expected in zip(trainer.latent_dynamics.calls[0]["t_Grid"], reference.latent_dynamics.calls):
+        torch.testing.assert_close(grid, expected["t_Grid"][0])
 
 
 def _skip_weak_data_setup(self: Second_Order_Weak) -> None:
@@ -273,4 +385,5 @@ def test_Iterate_calls_shared_IC_losses_only_when_active(
         for grid in grids:
             cutoff: float = proportion * (grid[-1].item() - grid[0].item()) + grid[0].item()
             expected_lengths.append(sum(not bool(time > cutoff) for time in grid))
-    assert [len(call["t_Grid"][0]) for call in trainer.latent_dynamics.calls] == expected_lengths
+    assert [len(grid) for call in trainer.latent_dynamics.calls for grid in call["t_Grid"]] == expected_lengths
+    assert len(trainer.latent_dynamics.calls) == len(expected_lengths) // 2
