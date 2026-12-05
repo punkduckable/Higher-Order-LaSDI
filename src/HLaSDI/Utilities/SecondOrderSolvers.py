@@ -479,7 +479,11 @@ def _rk4_affine_chunk(
         b_chunk            : torch.Tensor,  # [8, 3, B, d]
         step_factors_chunk : torch.Tensor,  # [8, 6, padded B]
         ) -> tuple[torch.Tensor, torch.Tensor]:
-    r"""Advance eight affine RK4 intervals, retaining every intermediate state."""
+    r"""Advance eight affine RK4 intervals, retaining every intermediate state.
+
+    Note: We deliberately use elementwise products and reductions for the packed affine stages. 
+    This lets the compiler fuse small matvecs and their gradients with stage arithmetic.
+    """
 
     # Initialize lists to hold the D, V computed at each step in this chunk.
     D_list : list[torch.Tensor] = [];
@@ -487,52 +491,57 @@ def _rk4_affine_chunk(
 
     # Loop through the steps in this chunk.
     for KC_n, b_n, step_factors_n in zip(
-            KC_chunk.unbind(dim=0), b_chunk.unbind(dim=0), step_factors_chunk.unbind(dim=0)):
+            KC_chunk.unbind(dim=0), b_chunk.unbind(dim = 0), step_factors_chunk.unbind(dim = 0)):
         # KC_n.shape = [3, B, d, 2d], and b_n.shape = [3, B, d]. The leading axis specifies
         # the stage. Unbinding along this axis gives us the KC and b coefficients for the
         # start, mid, and end stages.
-        KC_start, KC_mid, KC_end    = KC_n.unbind(dim=0);
-        b_start, b_mid, b_end       = b_n.unbind(dim=0);
+        KC_start, KC_mid, KC_end    = KC_n.unbind(dim = 0);                 # [B, d, 1]
+        b_start, b_mid, b_end       = b_n.unbind(dim = 0);                  # [B, d, 1]
 
-        # Keep states and accelerations as column vectors for the batched matmuls.
+        # Keep states and accelerations as column vectors for the RK4 updates.
         # Each factor row has a 16-byte-aligned start; select the active batch entries.
         h, h_half, h_squared_quarter, h_squared_half, h_squared_sixth, h_sixth = (
-            step_factors_n[:, :yn.shape[0], None, None].unbind(dim=0));
+            step_factors_n[:, :yn.shape[0], None, None].unbind(dim = 0));
 
         # Stage 1:
         #   l_1 = K(t_n)y_n + C(t_n)y'_n + b(t_n)
         # The "start" stage coefficients hold K(t_n), C(t_n), and b(t_n).
-        # baddbmm adds the bias to the batched matrix-vector product.
-        l1 : torch.Tensor = torch.baddbmm(
-            b_start.unsqueeze(-1), KC_start, torch.cat((yn, vn), dim=1));
+        # Broadcast [B, 2d] states across matrix rows and reduce the input axis.
+        # This avoids an external matrix-product call at each stage.
+        state1 : torch.Tensor = torch.cat((yn, vn), dim = 1).squeeze(-1);   # [B, 2d]
+        l1 : torch.Tensor = ((KC_start * state1.unsqueeze(1)).sum(dim = -1, keepdim = True)
+                             + b_start.unsqueeze(-1));
 
         # Stage 2:
         #   l_2 = K(t_n + h/2)[y_n + (h/2)y'_n] + C(t_n + h/2)[y'_n + (h/2)l_1] + b(t_n + h/2)
         # The "midpoint" stage coefficients hold K(t_n + h/2), C(t_n + h/2), and b(t_n + h/2).
-        y2 : torch.Tensor = yn + h_half * vn;
-        v2 : torch.Tensor = vn + h_half * l1;
-        l2 : torch.Tensor = torch.baddbmm(
-            b_mid.unsqueeze(-1), KC_mid, torch.cat((y2, v2), dim=1));
+        y2 : torch.Tensor = yn + h_half * vn;                               # [B, d, 1]
+        v2 : torch.Tensor = vn + h_half * l1;                               # [B, d, 1]
+        state2 : torch.Tensor = torch.cat((y2, v2), dim = 1).squeeze(-1);   # [B, 2d]
+        l2 : torch.Tensor = ((KC_mid * state2.unsqueeze(1)).sum(dim = -1, keepdim = True)
+                             + b_mid.unsqueeze(-1));
 
         # Stage 3:
         #   l_3 = K(t_n + h/2)[y_n + (h/2)y'_n + (h^2/4)l_1] + C(t_n + h/2)[y'_n + (h/2)l_2] + b(t_n + h/2)
         # This stage reuses midpoint coefficients at the updated half-step state.
-        y3 : torch.Tensor = y2 + h_squared_quarter * l1;
-        v3 : torch.Tensor = vn + h_half * l2;
-        l3 : torch.Tensor = torch.baddbmm(
-            b_mid.unsqueeze(-1), KC_mid, torch.cat((y3, v3), dim=1));
+        y3 : torch.Tensor = y2 + h_squared_quarter * l1;                    # [B, d, 1]
+        v3 : torch.Tensor = vn + h_half * l2;                               # [B, d, 1]
+        state3 : torch.Tensor = torch.cat((y3, v3), dim = 1).squeeze(-1);   # [B, 2d]
+        l3 : torch.Tensor = ((KC_mid * state3.unsqueeze(1)).sum(dim = -1, keepdim = True)
+                             + b_mid.unsqueeze(-1));
 
         # Stage 4:
         #   l_4 = K(t_n + h)[y_n + h y'_n + (h^2/2) l_2] + C(t_n + h)[y'_n + h l_3] + b(t_n + h)
         # The "end" stage coefficients hold K(t_n + h), C(t_n + h), and b(t_n + h)
-        y4 : torch.Tensor = yn + h * vn + h_squared_half * l2;
-        v4 : torch.Tensor = vn + h * l3;
-        l4 : torch.Tensor = torch.baddbmm(
-            b_end.unsqueeze(-1), KC_end, torch.cat((y4, v4), dim=1));
+        y4 : torch.Tensor = yn + h * vn + h_squared_half * l2;  # [B, d, 1]
+        v4 : torch.Tensor = vn + h * l3;                        # [B, d, 1]
+        state4 : torch.Tensor = torch.cat((y4, v4), dim = 1).squeeze(-1); # [B, 2d]
+        l4 : torch.Tensor = ((KC_end * state4.unsqueeze(1)).sum(dim = -1, keepdim = True)
+                             + b_end.unsqueeze(-1));
 
         # Compute the second-order RK4 update for this step.
-        yn = yn + h * vn + h_squared_sixth * (l1 + l2 + l3);
-        vn = vn + h_sixth * (l1 + 2 * l2 + 2 * l3 + l4);
+        yn = yn + h * vn + h_squared_sixth * (l1 + l2 + l3);    # [B, d, 1]
+        vn = vn + h_sixth * (l1 + 2 * l2 + 2 * l3 + l4);        # [B, d, 1]
 
         # Append the solved displacement, velocity from the end of this step to the lists.
         D_list.append(yn);

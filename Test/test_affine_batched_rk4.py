@@ -182,54 +182,49 @@ def test_affine_batched_rk4_dense_time_dependent_coefficients_match_scalar_refer
         torch.testing.assert_close(actual, expected, rtol=1.0e-11, atol=1.0e-12)
 
 
-def test_affine_rk4_chunk_uses_one_packed_baddbmm_per_stage(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    """Each RK stage in the chunk evaluates packed K/C with one column vector."""
+def test_affine_rk4_chunk_uses_reductions_without_matrix_products() -> None:
+    """Forward and backward use reductions instead of separate matrix products."""
+    torch.manual_seed(23)
     batch_size, state_size = 3, 2
-    y = torch.randn(batch_size, state_size, 1)
-    v = torch.randn(batch_size, state_size, 1)
+    y = torch.randn(batch_size, state_size, 1, requires_grad=True)
+    v = torch.randn(batch_size, state_size, 1, requires_grad=True)
     matrix = torch.eye(state_size).expand(batch_size, -1, -1)
     packed_matrix = torch.cat((matrix, matrix), dim=-1)
     bias = torch.zeros(batch_size, state_size)
     h = torch.tensor([0.1, 0.1, 0.1, 0.0])
     step_factors = torch.stack((h, h / 2, h.square() / 4,
                                 h.square() / 2, h.square() / 6, h / 6))
-    original_baddbmm = torch.baddbmm
-    baddbmm_calls = 0
-
-    def check_baddbmm(bias: torch.Tensor, left: torch.Tensor,
-                      right: torch.Tensor) -> torch.Tensor:
-        """Verify the packed operand layout without changing the operation."""
-        nonlocal baddbmm_calls
-        assert bias.shape == (batch_size, state_size, 1)
-        assert left.shape == (batch_size, state_size, 2 * state_size)
-        assert right.shape == (batch_size, 2 * state_size, 1)
-        assert right.stride() == (2 * state_size, 1, 1)
-        baddbmm_calls += 1
-        return original_baddbmm(bias, left, right)
-
-    monkeypatch.setattr(torch, "baddbmm", check_baddbmm)
     n_steps = second_order_solvers._RK4_AFFINE_CHUNK_SIZE
-    KC_chunk = packed_matrix.expand(n_steps, 3, -1, -1, -1)
-    b_chunk = bias.expand(n_steps, 3, -1, -1)
+    KC_chunk = packed_matrix.expand(n_steps, 3, -1, -1, -1).clone().requires_grad_()
+    b_chunk = bias.expand(n_steps, 3, -1, -1).clone().requires_grad_()
     factors_chunk = step_factors.expand(n_steps, -1, -1)
-    D, V = second_order_solvers._rk4_affine_chunk(y, v, KC_chunk, b_chunk, factors_chunk)
-    assert baddbmm_calls == 4 * n_steps
+
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
+        D, V = second_order_solvers._rk4_affine_chunk(y, v, KC_chunk, b_chunk, factors_chunk)
+        torch.autograd.grad(D.square().sum() + V.square().sum(), (y, v, KC_chunk, b_chunk))
+
+    operator_names: set[str] = {event.key for event in profile.key_averages()}
+    assert not operator_names.intersection({"aten::baddbmm", "aten::bmm", "aten::mm", "aten::matmul"})
+    assert {"aten::mul", "aten::sum"}.issubset(operator_names)
     assert D.shape == V.shape == (n_steps, batch_size, state_size, 1)
 
 
-def test_affine_rk4_chunk_matches_classical_rk4_and_gradients() -> None:
+@pytest.mark.parametrize("batch_size, state_size, dtype", [
+    (3, 2, torch.float64), (4, 20, torch.float32), (16, 20, torch.float32),
+])
+def test_affine_rk4_chunk_matches_classical_rk4_and_gradients(
+        batch_size: int, state_size: int, dtype: torch.dtype) -> None:
     """The chunk matches independent first-order RK4 and freezes zero-step padding."""
     torch.manual_seed(19)
-    batch_size, state_size = 3, 2
     n_steps = second_order_solvers._RK4_AFFINE_CHUNK_SIZE
+    padded_size: int = batch_size + (-batch_size) % (16 // torch.empty((), dtype=dtype).element_size())
     values = (
-        torch.randn(batch_size, state_size, 1, dtype=torch.float64),
-        torch.randn(batch_size, state_size, 1, dtype=torch.float64),
+        torch.randn(batch_size, state_size, 1, dtype=dtype),
+        torch.randn(batch_size, state_size, 1, dtype=dtype),
         0.1 * torch.randn(n_steps, 3, batch_size, state_size, 2 * state_size,
-                          dtype=torch.float64),
-        0.1 * torch.randn(n_steps, 3, batch_size, state_size, dtype=torch.float64),
-        torch.full((n_steps, 4), 0.02, dtype=torch.float64),
+                          dtype=dtype),
+        0.1 * torch.randn(n_steps, 3, batch_size, state_size, dtype=dtype),
+        torch.full((n_steps, padded_size), 0.02, dtype=dtype),
     )
     values[-1][5:] = 0.0
     values[-1][:, batch_size:] = 0.0
@@ -266,22 +261,25 @@ def test_affine_rk4_chunk_matches_classical_rk4_and_gradients() -> None:
 
     chunk_outputs = solve(True)
     eager_outputs = solve(False)
+    rtol: float = 1.0e-12 if dtype == torch.float64 else 2.0e-5
+    atol: float = 1.0e-12 if dtype == torch.float64 else 2.0e-6
     for actual, expected in zip(chunk_outputs[:2], eager_outputs[:2]):
-        torch.testing.assert_close(actual, expected, rtol=1.0e-12, atol=1.0e-12)
+        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
         assert torch.equal(actual[5:], actual[4].expand_as(actual[5:]))
     for actual, expected in zip(chunk_outputs[2], eager_outputs[2]):
-        torch.testing.assert_close(actual, expected, rtol=1.0e-12, atol=1.0e-12)
+        torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("n_steps", [8, 11])
+@pytest.mark.parametrize("batch_size", [4, 16])
 def test_affine_batched_rk4_compiled_chunk_matches_eager(
-        n_steps: int, monkeypatch: pytest.MonkeyPatch) -> None:
+        n_steps: int, batch_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """Full and padded CUDA chunks preserve trajectories and gradients at the profiled B/d."""
     torch.manual_seed(21)
     device = "cuda"
     dtype = torch.float32
-    batch_size, state_size = 16, 20
+    state_size = 20
     grid = (0.03 * torch.arange(n_steps + 1, device=device, dtype=dtype)[:, None]).expand(
         -1, batch_size).contiguous()
     grid[n_steps - 2:, 1] = grid[n_steps - 3, 1]
