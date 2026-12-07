@@ -20,7 +20,7 @@
 #flux: --time-limit=300
 #
 # Keep Flux's own wrapper output separate from the Python stdout/stderr logs.
-# The Python logs are written below and then moved into this run's results directory.
+# The Python logs are written below and then moved into this run's output directory.
 #flux: --output=flux-{{id}}.log
 #flux: --error=flux-{{id}}.err
 
@@ -40,7 +40,7 @@ RepositoryRoot=""
 ExamplesDir="examples"
 
 # Python stdout/stderr files. These are created in the repository root and
-# moved into this run's results directory after training/analysis finishes.
+# moved into this run's output directory after training/analysis finishes.
 STDOUT_FILE="HLaSDI_${FLUX_JOB_ID:-manual}_stdout.txt"
 STDERR_FILE="HLaSDI_${FLUX_JOB_ID:-manual}_stderr.txt"
 
@@ -173,16 +173,16 @@ RUN_RESULTS_DIR="$(
     sed -n 's/^.*Results directory:[[:space:]]*//p' "$STDERR_FILE" "$STDOUT_FILE" 2>/dev/null | tail -n 1
 )"
 if [[ -n "$RUN_RESULTS_DIR" ]]; then
-    echo "Run results directory: ${RUN_RESULTS_DIR}"
+    echo "Run output directory: ${RUN_RESULTS_DIR}"
 else
-    echo "WARNING: could not determine run-specific results directory from workflow logs." >&2
+    echo "WARNING: could not determine run-specific output directory from workflow logs." >&2
 fi
 
 ARTIFACT_FILE=""
 analysis_status=0
 if [[ "$workflow_status" -eq 0 ]]; then
     if [[ -n "$RUN_RESULTS_DIR" && -d "$RUN_RESULTS_DIR" ]]; then
-        # Fetch the serialized experiment artifact from this run's results directory.
+        # Fetch the serialized experiment artifact from this run's output directory.
         ARTIFACT_FILE="$(
             "$PYTHON" -c 'from pathlib import Path; import sys
 run_dir = Path(sys.argv[1])
@@ -199,7 +199,7 @@ print(max(files, key=lambda p: p.stat().st_mtime).resolve() if files else "")' "
         analysis_status=$?
         echo "Analysis workflow finished at $(date) with exit code ${analysis_status}"
     else
-        echo "ERROR: training succeeded, but no new serialized experiment artifact was found in results/." >&2
+        echo "ERROR: training succeeded, but no new serialized experiment artifact was found in the run's Outputs directory." >&2
         analysis_status=2
     fi
 else
@@ -235,10 +235,7 @@ print(metrics_files[-1].resolve() if metrics_files else "")' "$ARCHIVE_DIR"
     )"
 
     if [[ -n "$METRICS_FILE" && -f "$METRICS_FILE" ]]; then
-        METRICS_BASENAME="$(basename "$METRICS_FILE")"
-        PHYSICS_NAME="${METRICS_BASENAME%_metrics.jsonl}"
-        RUN_ID="$(basename "$ARCHIVE_DIR")"
-        TB_LOGDIR="${REPO_ROOT}/tb_runs/${PHYSICS_NAME}/${RUN_ID}"
+        TB_LOGDIR="${ARCHIVE_DIR}/tb_runs"
         echo "Building TensorBoard files at $(date)"
         echo "Metrics: ${METRICS_FILE}"
         echo "Logdir:  ${TB_LOGDIR}"
@@ -251,7 +248,7 @@ print(metrics_files[-1].resolve() if metrics_files else "")' "$ARCHIVE_DIR"
         echo "WARNING: no run *_metrics.jsonl file found for TensorBoard conversion." >&2
     fi
 else
-    echo "WARNING: could not determine run-specific results directory for log archival/TensorBoard conversion." >&2
+    echo "WARNING: could not determine run-specific output directory for log archival/TensorBoard conversion." >&2
 fi
 
 if [[ "$workflow_status" -ne 0 ]]; then
