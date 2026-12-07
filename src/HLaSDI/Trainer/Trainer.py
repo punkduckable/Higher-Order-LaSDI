@@ -274,7 +274,7 @@ class Trainer:
         run_ID : str | None
             Optional run identifier. If None, the trainer creates a new run-specific identifier
             from the physics type, current time, and PID. If supplied, the trainer uses this
-            identifier for its checkpoint, results, and figures directories.
+            identifier for its directory under Outputs.
 
 
         -------------------------------------------------------------------------------------------
@@ -346,7 +346,7 @@ class Trainer:
         else:
             self.run_ID     : str   = run_ID;
 
-        # Make run-specific checkpoint/results/figures directories.
+        # Make the output directory and its checkpoint and figure subdirectories.
         self._Set_Run_Directories();
         LOGGER.info("Checkpoint directory:  %s" % self.checkpoint_dir);
         LOGGER.info("Checkpoint file:       %s" % self.checkpoint_file);
@@ -379,12 +379,12 @@ class Trainer:
         src_dir                 : str   = os.path.dirname(os.path.abspath(__file__));                         # .../Higher-Order-LaSDI/src/HLaSDI/Trainer
         project_dir             : Path  = Path(os.path.abspath(os.path.join(src_dir, os.pardir, os.pardir, os.pardir)));
 
-        # Now set up paths for run-specific figures, results, checkpoints, and metrics.
-        self.checkpoint_dir     : str   = str(project_dir / "checkpoint" / self.run_ID);
+        # Keep all outputs for this run in one directory.
+        self.results_dir        : str   = str(project_dir / "Outputs" / self.run_ID);
+        self.checkpoint_dir     : str   = str(Path(self.results_dir) / "checkpoint");
         self.checkpoint_file    : str   = str(Path(self.checkpoint_dir) / "checkpoint.pt");
         self.checkpoint_path    : str   = self.checkpoint_file;
-        self.results_dir        : str   = str(project_dir / "results" / self.run_ID);
-        self.figures_dir        : str   = str(project_dir / "Figures" / self.run_ID);
+        self.figures_dir        : str   = str(Path(self.results_dir) / "Figures");
         self.metrics_path       : str   = os.path.join(self.results_dir, self.physics.config.type + '_metrics.jsonl');
 
         # Make the directories.

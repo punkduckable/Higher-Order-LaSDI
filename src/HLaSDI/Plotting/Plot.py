@@ -230,7 +230,7 @@ def Plot_Latent_Trajectories(physics         : Physics,
             plt.ylabel(r'$z$');
             plt.title(title);
 
-            # Save the figure under Higher-Order-LaSDI/Figures (independent of CWD).
+            # Save the figure in the supplied run-specific directory.
             figures_dir.mkdir(parents = True, exist_ok = True);
             save_file_path: str = str(figures_dir / save_file_name);
             plt.savefig(save_file_path);
@@ -603,7 +603,7 @@ def _Plot_Heatmap2d( values              : numpy.ndarray,
     # placed near the top-left of the heatmap.
     ax.set_title(title, fontsize = 18, pad = 36);
 
-    # Save the figure under Higher-Order-LaSDI/Figures (independent of CWD).
+    # Save the figure in the supplied run-specific directory.
     figures_dir.mkdir(parents=True, exist_ok=True);
     save_file_path: str = str(figures_dir / save_file_name);
     # Ensure labels/ticks are not clipped in saved figures.
@@ -1013,7 +1013,7 @@ def trainSpace_RelativeErrors_Heatmap(
         # Adjust layout to prevent label cutoff
         plt.tight_layout();
 
-        # Save the figure under Higher-Order-LaSDI/Figures (independent of CWD).
+        # Save the figure in the supplied run-specific directory.
         figures_dir.mkdir(parents=True, exist_ok=True);
         save_file_path: str = str(figures_dir / (file_prefix + ("_D^%d U_" % d) + "TrainSpaceRelativeErrorHeatmap.png"));
         fig.savefig(save_file_path, dpi = 150, bbox_inches = 'tight');

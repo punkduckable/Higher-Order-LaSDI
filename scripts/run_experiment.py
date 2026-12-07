@@ -104,7 +104,7 @@ def main():
     trainer, sampler, param_space, physics, encoder_decoder, latent_dynamics = Initialize_Trainer(config, restart_dict);
 
     # Back up the exact config file used to start this trainer immediately after the run-specific
-    # results directory exists. This preserves the launch-time settings even if the source YAML is
+    # output directory exists. This preserves the launch-time settings even if the source YAML is
     # edited before training/analysis completes.
     config_backup_path : Path = Path(trainer.results_dir) / Path(args.config).name;
     shutil.copy2(args.config, config_backup_path);
@@ -306,7 +306,7 @@ def Save(   param_space         : ParameterSpace,
     assert(physics.n_IC             == n_IC);
 
     # Set up the restart path.
-    # Use an absolute results directory under the project root (Higher-Order-LaSDI/results),
+    # Use the run's absolute output directory under Higher-Order-LaSDI/Outputs,
     # independent of the current working directory.
     results_dir = Path(trainer.results_dir);
     results_dir.mkdir(parents=True, exist_ok=True);

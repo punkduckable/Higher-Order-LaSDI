@@ -20,7 +20,7 @@ Each piece has a base class that defines the interface used by the rest of the c
 - **EncoderDecoder Architectures**: Standard autoencoder, paired autoencoder for higher-order systems
 - **Rich Activation Functions**: Support for 20+ activation functions including sine, ReLU, tanh, GELU, and more
 - **Visualization Tools**: Automated plotting of latent trajectories, error heatmaps, and solution animations
-- **Training stability & diagnostics**: Gradient clipping (typically configured under `trainer.<TrainerType>.gradient_clip`) to prevent exploding gradients, and scalar metric logging to `results/*_metrics.jsonl` for post-hoc analysis
+- **Training stability & diagnostics**: Gradient clipping (typically configured under `trainer.<TrainerType>.gradient_clip`) to prevent exploding gradients, and scalar metric logging to `Outputs/<run_ID>/*_metrics.jsonl` for post-hoc analysis
 
 ## Getting Started
 
@@ -999,13 +999,25 @@ PYTHONPATH=src uv run --extra dev python -m pytest -q Test
 
 ## Output and Results
 
-Training produces several outputs:
+Each training run writes its outputs to `Outputs/<run_ID>/` under the project root, independent
+of the current working directory. The run ID keeps the existing naming scheme:
+`<physics_type>_<MM_DD_HH_MM_SS>_<pid>`. Analysis uses the saved run ID and writes to the same
+run directory. Existing files in the old `results/`, `Figures/`, and `checkpoint/` directories
+are not moved.
 
 ### Saved Files
-- **Checkpoint**: `checkpoint/checkpoint.pt` – EncoderDecoder weights plus exported `LatentDynamics` state, including `train_coefs`
-- **Results**: `results/<physics_type>_metrics.jsonl` – One JSON object per epoch containing scalar metrics and total losses
-- **Figures**: `Figures/*.png` – Latent trajectory plots, error heatmaps
-- **Animations**: `Figures/*.mp4` – Solution animations (if generated)
+- **Experiment artifact**: `Outputs/<run_ID>/<physics_type>.npy` – Serialized experiment state for restart and analysis
+- **Config**: `Outputs/<run_ID>/<example>.yml` – Copy of the launch configuration
+- **Checkpoint**: `Outputs/<run_ID>/checkpoint/checkpoint.pt` – EncoderDecoder weights plus exported `LatentDynamics` state, including `train_coefs`
+- **Metrics**: `Outputs/<run_ID>/<physics_type>_metrics.jsonl` – One JSON object per epoch containing scalar metrics and total losses
+- **Figures**: `Outputs/<run_ID>/Figures/*.png` – Latent trajectory plots, error heatmaps
+- **Animations**: `Outputs/<run_ID>/Figures/*.mp4` – Solution animations (if generated)
+- **Logs**: `Outputs/<run_ID>/*_stdout.txt` and `*_stderr.txt` – Python logs archived by the batch scripts
+- **TensorBoard**: `Outputs/<run_ID>/tb_runs/` – Event files generated from the metrics
+
+For analysis, pass an absolute artifact path, a path relative to the current directory, or
+`<run_ID>/<physics_type>.npy` relative to `Outputs/`. For a restart, set `workflow.restart_file`
+to `Outputs/<run_ID>/<physics_type>.npy`. A restarted training run creates a new run directory.
 
 ### Gradient clipping
 
@@ -1015,7 +1027,7 @@ To prevent exploding gradients during training, Trainer subclasses apply global 
 
 During training, the trainer appends one JSON object per epoch to a JSON Lines file (see `src/HLaSDI/Trainer/Trainer.py`):
 
-- Path: `results/<physics_type>_metrics.jsonl` (where `<physics_type>` is `config['physics']['type']`)
+- Path: `Outputs/<run_ID>/<physics_type>_metrics.jsonl` (where `<physics_type>` is `config['physics']['type']`)
 - Type: UTF-8 JSON Lines (`.jsonl`), one row per epoch
 
 Each row has the structure:
@@ -1045,7 +1057,7 @@ Reading the file:
 import json
 
 rows = []
-with open("results/Burgers_metrics.jsonl", "r", encoding="utf-8") as f:
+with open("Outputs/<run_ID>/Burgers_metrics.jsonl", "r", encoding="utf-8") as f:
     for line in f:
         rows.append(json.loads(line))
 
@@ -1067,9 +1079,9 @@ JSONL metrics during the run, and TensorBoard event files can be generated after
 ```bash
 uv sync --extra viz
 
-uv run python scripts/jsonl_to_tensorboard.py results/Thermal_metrics.jsonl --logdir tb_runs/Thermal
+uv run python scripts/jsonl_to_tensorboard.py "Outputs/<run_ID>/Thermal_metrics.jsonl"
 
-uv run tensorboard --logdir tb_runs --host 0.0.0.0 --port 6006
+uv run tensorboard --logdir Outputs --host 0.0.0.0 --port 6006
 ```
 
 If TensorBoard fails with `ModuleNotFoundError: No module named 'pkg_resources'`, your

@@ -344,7 +344,6 @@ if __name__ == "__main__":
                                 x_values    = physics.x_values,
                                 y_values    = physics.y_values,
                                 T           = T_np,
-                                save_dir    = os.path.join(os.path.dirname(os.path.abspath(os.path.pardir)), "Figures", "Burgers2D"),
                                 fname       = "Burgers2D.mp4",
                                 levels      = 300,
                                 fps         = 30,
