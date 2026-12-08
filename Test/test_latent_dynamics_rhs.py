@@ -1,13 +1,16 @@
+import inspect
 import os
 import sys
+from unittest.mock import patch
 
 import numpy
+import pytest
 import torch
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.append(SRC)
 
-from HLaSDI.LatentDynamics import SOME, SOME_weak, CABLE, CABLE_weak, DampedSpring, DampedSpring_weak, SINDy, SINDy_weak, SwitchSINDy, SwitchSINDy_weak
+from HLaSDI.LatentDynamics import LatentDynamics, SOME, SOME_weak, CABLE, CABLE_weak, DampedSpring, DampedSpring_weak, SINDy, SINDy_weak, SwitchSINDy, SwitchSINDy_weak
 from HLaSDI.Schemas import (
     SOMELatentDynamicsConfig,
     CABLELatentDynamicsConfig,
@@ -339,7 +342,7 @@ def test_some_tail_losses_handle_displacement_and_velocity_pools_independently()
     result = ld.compute_losses(
         Latent_States=[[z, dz]],
         t_Grid=[t],
-        step=0,
+        step_in_round=0,
         params=params,
     )
 
@@ -366,7 +369,7 @@ def test_some_compute_losses_differentiates_velocity_on_nonuniform_grid():
     ld.unmasked_C = torch.zeros((2, 1, 1), dtype=torch.float32, requires_grad=True)
     ld.unmasked_b = torch.zeros((2, 1, 1), dtype=torch.float32, requires_grad=True)
 
-    losses = ld.compute_losses(Latent_States=[[z, dz]], t_Grid=[t], step=0, params=params).losses
+    losses = ld.compute_losses(Latent_States=[[z, dz]], t_Grid=[t], step_in_round=0, params=params).losses
 
     assert torch.allclose(losses["LD"], torch.tensor(0.0, dtype=torch.float64), atol=1.0e-14)
 
@@ -396,6 +399,41 @@ def test_some_simulate_integrates_constant_uniform_expert_mixture_torch_inputs()
     assert dz.shape == expected_dz.shape
     assert torch.allclose(z, expected_z)
     assert torch.allclose(dz, expected_dz)
+
+    # NumPy/CPU inference retains the readable scalar RK4 reference path.
+    z_np, dz_np = ld.simulate(
+        IC=[[z0.numpy(), dz0.numpy()]], t_Grid=[t], params=params, time_domain=[t]
+    )[0]
+    numpy.testing.assert_allclose(z_np, expected_z.numpy(), rtol=1.0e-6, atol=1.0e-6)
+    numpy.testing.assert_allclose(dz_np, expected_dz.numpy(), rtol=1.0e-6, atol=1.0e-6)
+
+
+def test_some_and_some_weak_precompute_gate_once_per_tensor_rollout_with_gradients():
+    params = numpy.array([[0.25]])
+    t = numpy.array([0.0, 0.25, 0.5])
+
+    for model, config in (
+        (SOME, _some_config_with_settings(hidden_widths=[1])),
+        (SOME_weak, _some_w_config(hidden_widths=[1])),
+    ):
+        ld = model(n_z=1, Uniform_t_Grid=True, n_p=1, config=config)
+        _zero_some_gate(ld)
+        ld.unmasked_K = torch.zeros((2, 1, 1), requires_grad=True)
+        ld.unmasked_C = torch.zeros((2, 1, 1), requires_grad=True)
+        ld.unmasked_b = torch.tensor([[[1.0]], [[3.0]]], requires_grad=True)
+        z0 = torch.tensor([1.0], requires_grad=True)
+        dz0 = torch.tensor([2.0], requires_grad=True)
+
+        assert ld.w.layers[0].weight.shape[1] == 2  # normalized time and one parameter
+        with patch.object(ld.w, "forward", wraps=ld.w.forward) as gate_forward:
+            z, dz = ld.simulate(IC=[[z0, dz0]], t_Grid=[t], params=params, time_domain=[t])[0]
+
+        assert gate_forward.call_count == 1
+        assert gate_forward.call_args.args[0].shape == (5, 2)  # start/mid/end stage times
+        (z.sum() + dz.sum()).backward()
+        gate_grad = ld.w.layers[-1].bias.grad
+        assert gate_grad is not None and torch.isfinite(gate_grad).all()
+        assert torch.count_nonzero(gate_grad) > 0
 
 
 def test_some_simulate_uses_reference_time_domain_for_gate_normalization():
@@ -625,17 +663,100 @@ def test_cable_compute_losses_updates_and_applies_hard_coefficient_masks():
     ld.unmasked_A = torch.tensor([[[0.25]], [[2.0]]], dtype=torch.float32, requires_grad=True)
     ld.unmasked_b = torch.tensor([[[0.25]], [[3.0]]], dtype=torch.float32, requires_grad=True)
 
-    ld.compute_losses(Latent_States=[[z]], t_Grid=[t], step=1, params=params)
+    ld.compute_losses(Latent_States=[[z]], t_Grid=[t], step_in_round=1, params=params)
 
     assert torch.allclose(ld.A_mask, torch.ones_like(ld.A_mask))
     assert torch.allclose(ld.b_mask, torch.ones_like(ld.b_mask))
 
-    ld.compute_losses(Latent_States=[[z]], t_Grid=[t], step=2, params=params)
+    ld.compute_losses(Latent_States=[[z]], t_Grid=[t], step_in_round=2, params=params)
 
     assert torch.allclose(ld.A_mask, torch.tensor([[[0.0]], [[1.0]]]))
     assert torch.allclose(ld.b_mask, torch.tensor([[[0.0]], [[1.0]]]))
     assert torch.allclose(ld.A.detach(), torch.tensor([[[0.0]], [[2.0]]]))
     assert torch.allclose(ld.b.detach(), torch.tensor([[[0.0]], [[3.0]]]))
+
+
+@pytest.mark.parametrize("ld_type", [CABLE, CABLE_weak, SOME, SOME_weak])
+def test_coefficient_mask_schedule_restarts_each_round_and_retains_masks(
+    ld_type: type[CABLE] | type[SOME],
+) -> None:
+    """Prune only at round-local thresholds without restoring previously removed entries."""
+    settings: dict[str, bool | float | int] = {
+        "use_mask": True, "mask_threshold": 0.5,
+        "first_mask_step": 2, "mask_update_freq": 2,
+    }
+    if ld_type is CABLE:
+        ld: CABLE | SOME = ld_type(
+            n_z=1, Uniform_t_Grid=True, n_p=1,
+            config=_cable_config_with_settings(**settings),
+        )
+    elif ld_type is CABLE_weak:
+        config_dict: dict = _cable_w_config().model_dump()
+        config_dict["cable"].update(settings)
+        ld = ld_type(n_z=1, Uniform_t_Grid=True, n_p=1,
+                     config=WeakCABLELatentDynamicsConfig.model_validate(config_dict))
+    elif ld_type is SOME:
+        ld = ld_type(n_z=1, Uniform_t_Grid=True, n_p=1,
+                     config=_some_config_with_settings(**settings))
+    else:
+        ld = ld_type(n_z=1, Uniform_t_Grid=True, n_p=1,
+                     config=_some_w_config(**settings))
+
+    params: numpy.ndarray = numpy.array([[0.25]])
+    t: torch.Tensor = torch.linspace(0.0, 1.0, 9)
+    latent_states: list[list[torch.Tensor]] = [[torch.zeros((9, 1)) for _ in range(ld.n_IC)]]
+    if isinstance(ld, (CABLE_weak, SOME_weak)):
+        ld.add_weight_functions(params[0], t)
+    coefficient_names: tuple[str, ...] = (
+        ("unmasked_A", "unmasked_b") if isinstance(ld, CABLE)
+        else ("unmasked_K", "unmasked_C", "unmasked_b")
+    )
+    mask_names: tuple[str, ...] = (
+        ("A_mask", "b_mask") if isinstance(ld, CABLE) else ("K_mask", "C_mask", "b_mask")
+    )
+    with torch.no_grad():
+        for name in coefficient_names:
+            coefficient: torch.Tensor = getattr(ld, name)
+            coefficient.fill_(1.0)
+            coefficient.flatten()[0] = 0.25
+
+    with patch.object(ld, "_update_mask", wraps=ld._update_mask) as update_mask:
+        for round_index in range(2):
+            if round_index == 1:
+                # Make a surviving entry small and a removed entry large before the next round.
+                with torch.no_grad():
+                    for name in coefficient_names:
+                        coefficient = getattr(ld, name)
+                        coefficient.flatten()[0] = 2.0
+                        coefficient.flatten()[-1] = 0.25
+            previous_masks: list[torch.Tensor] = [getattr(ld, name).clone() for name in mask_names]
+
+            for step_in_round in range(6):
+                ld.compute_losses(Latent_States=latent_states, t_Grid=[t],
+                                  step_in_round=step_in_round, params=params)
+                expected_updates: int = (0 if step_in_round < 2 else 1 + (step_in_round - 2) // 2)
+                assert update_mask.call_count == 2 * round_index + expected_updates
+                for name, previous_mask in zip(mask_names, previous_masks):
+                    mask: torch.Tensor = getattr(ld, name)
+                    if step_in_round < 2:
+                        torch.testing.assert_close(mask, previous_mask, rtol=0.0, atol=0.0)
+                    else:
+                        assert mask.flatten()[0].item() == 0.0
+                        assert mask.flatten()[-1].item() == (1.0 if round_index == 0 else 0.0)
+
+
+@pytest.mark.parametrize(
+    "ld_type",
+    [LatentDynamics, CABLE, CABLE_weak, SOME, SOME_weak, SINDy, SINDy_weak,
+     SwitchSINDy, SwitchSINDy_weak, DampedSpring, DampedSpring_weak],
+)
+def test_compute_losses_documents_required_round_local_step(ld_type: type[LatentDynamics]) -> None:
+    """Expose the same required counter argument in the base and all concrete models."""
+    parameters: dict = inspect.signature(ld_type.compute_losses).parameters
+    assert "step" not in parameters
+    assert parameters["step_in_round"].default is inspect.Parameter.empty
+    assert "step_in_round : int" in ld_type.compute_losses.__doc__
+    assert "at zero in each round" in ld_type.compute_losses.__doc__
 
 
 def test_cable_export_load_restores_unmasked_coefficients_and_masks():
@@ -735,7 +856,7 @@ def test_cable_compute_losses_uses_dense_pre_topk_weights_for_diversity_and_tail
     result = ld.compute_losses(
         Latent_States=[[z]],
         t_Grid=[t],
-        step=0,
+        step_in_round=0,
         params=params,
     )
     losses = result.losses
@@ -788,7 +909,7 @@ def test_non_cable_latent_dynamics_log_loss_totals_only():
     result = ld.compute_losses(
         Latent_States=[[z], [z]],
         t_Grid=[t, t],
-        step=0,
+        step_in_round=0,
         params=params,
     )
 
@@ -813,7 +934,7 @@ def test_cable_global_losses_are_not_divided_by_number_of_parameters():
     losses = ld.compute_losses(
         Latent_States=[[z], [z]],
         t_Grid=[t, t],
-        step=0,
+        step_in_round=0,
         params=params,
     ).losses
 
@@ -835,7 +956,7 @@ def test_cable_weak_compute_losses_returns_scalar_totals_and_metrics():
     result = ld.compute_losses(
         Latent_States=[[z]],
         t_Grid=[t],
-        step=0,
+        step_in_round=0,
         params=params,
     )
 
@@ -887,7 +1008,7 @@ def test_some_weak_compute_losses_returns_scalar_totals_and_separate_weak_metric
     result = ld.compute_losses(
         Latent_States=[[z, dz]],
         t_Grid=[t],
-        step=0,
+        step_in_round=0,
         params=params,
     )
 

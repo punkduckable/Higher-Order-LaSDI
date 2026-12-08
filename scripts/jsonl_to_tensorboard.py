@@ -16,9 +16,6 @@ from pathlib import Path
 from typing import Any
 
 
-METRICS_SUFFIX = "_metrics"
-
-
 def parse_args() -> argparse.Namespace:
     """Parse command-line arguments."""
 
@@ -37,7 +34,7 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help=(
             "Directory where TensorBoard event files will be written. If omitted, uses "
-            "tb_runs/<jsonl stem without _metrics>."
+            "tb_runs/ beside the JSONL file."
         ),
     )
     parser.add_argument(
@@ -69,10 +66,7 @@ def parse_args() -> argparse.Namespace:
 def default_logdir(jsonl_path: Path) -> Path:
     """Return the default TensorBoard output directory for a JSONL metrics file."""
 
-    stem = jsonl_path.stem
-    if stem.endswith(METRICS_SUFFIX):
-        stem = stem[: -len(METRICS_SUFFIX)]
-    return Path("tb_runs") / stem
+    return jsonl_path.parent / "tb_runs"
 
 
 def sanitize_tag_part(value: str) -> str:

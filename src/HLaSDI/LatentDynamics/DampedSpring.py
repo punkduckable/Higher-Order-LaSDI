@@ -11,7 +11,7 @@ from    HLaSDI.LatentDynamics.Interpolatable   import  InterpolatableLatentDynam
 from    HLaSDI.LatentDynamics.LatentDynamics   import  LD_Loss_Container;
 from    HLaSDI.Schemas                         import  DampedSpringLatentDynamicsConfig;
 from    HLaSDI.Utilities.FiniteDifference      import  Derivative1_Order4, Derivative1_Order2_NonUniform;
-from    HLaSDI.Utilities.SecondOrderSolvers    import  RK4;
+from    HLaSDI.Utilities.SecondOrderSolvers    import  RK4, RK4_affine_batched;
 from    HLaSDI.Utilities.Statistics            import  tensor_statistics;
 
 
@@ -215,7 +215,7 @@ class DampedSpring(InterpolatableLatentDynamics):
         self, 
         Latent_States : list[list[torch.Tensor]],
         t_Grid        : list[torch.Tensor],
-        step          : int,
+        step_in_round : int,
         params        : numpy.ndarray | None = None,
     ) -> LD_Loss_Container:
         r"""
@@ -243,6 +243,10 @@ class DampedSpring(InterpolatableLatentDynamics):
             The i'th element is a 1D tensor of shape (n_t(i)) holding the time grid for the i'th
             parameter combination.
 
+        step_in_round : int
+            Number of optimizer updates completed in the current training round. Accepted for 
+            the common latent-dynamics interface; this model does not use it.
+        
         params : numpy.ndarray, shape = (n_param, n_p)
             The i'th row holds the parameter values used to look up the corresponding native
             coefficient dictionary.
@@ -482,8 +486,11 @@ class DampedSpring(InterpolatableLatentDynamics):
                     time_domain : list[numpy.ndarray    | torch.Tensor],
                     sample      : bool = False) -> list[list[numpy.ndarray | torch.Tensor]]:
         r"""
-        Time integrates the latent dynamics from one initial condition for each combination of
-        parameter values.
+        Time-integrate the latent dynamics from one initial condition per parameter row.
+
+        If the ICs are on a cuda device, we integrate all initial conditions using a single 
+        RK4_affine_batched call. Otherwise, we integrate each initial state using independent 
+        RK4 solves.
 
 
         -------------------------------------------------------------------------------------------
@@ -493,13 +500,16 @@ class DampedSpring(InterpolatableLatentDynamics):
         IC : list[list[numpy.ndarray]] or list[list[torch.Tensor]], len = n_param
             i'th element is a two-element list `[D0, V0]`. Both `D0` and `V0` must be
             one-dimensional arrays/tensors of shape (n_z), holding the initial displacement and
-            velocity for the i'th parameter value.
+            velocity for the i'th parameter value. If IC is on a CUDA device, then all elements 
+            of this list must use the same device and dtype.
 
         t_Grid : list[numpy.ndarray] or list[torch.Tensor], len = n_param
-            i'th entry is a one-dimensional time grid of shape (n_t(i)).
+            i'th entry is a nonempty, one-dimensional time grid of shape (n_t(i)). If IC is on 
+            CUDA, then each time grid must have the same dtype as IC. 
 
         params: numpy.ndarray, shape = (n_param, n_p)
-            The i'th row holds the i'th combination of parameter values.
+            The i'th row holds the i'th combination of parameter values. Rows may repeat when
+            several rollout windows use the same training coefficients.
 
         time_domain : list[numpy.ndarray | torch.Tensor], len = n_param
             Full/reference time grids for API consistency with time-gated latent dynamics. The
@@ -515,28 +525,140 @@ class DampedSpring(InterpolatableLatentDynamics):
         Returns
         -------------------------------------------------------------------------------------------
 
-        Z : list[list[numpy.ndarray]] or list[list[torch.Tensor]], len = n_parm
+        Z : list[list[numpy.ndarray]] or list[list[torch.Tensor]], len = n_param
             i'th element is `[D, V]`. Both `D` and `V` have shape (n_t(i), n_z).
         """
 
-        # Checks.
+        # -----------------------------------------------------------------------------------------
+        # Checks and Setup
+        # -----------------------------------------------------------------------------------------
+
         assert isinstance(params, numpy.ndarray);
         assert len(params.shape) == 2;
+        assert params.shape[1] == self.n_p;
         n_param : int = params.shape[0];
         assert isinstance(t_Grid, list) and isinstance(IC, list);
         assert len(IC) == n_param and len(t_Grid) == n_param;
         assert isinstance(time_domain, list) and len(time_domain) == n_param;
+        for i in range(n_param):
+            ith_IC      : list[numpy.ndarray | torch.Tensor]    = IC[i];
+            ith_t_Grid  : numpy.ndarray | torch.Tensor          = t_Grid[i];
+            assert isinstance(ith_IC, list) and len(ith_IC) == 2;
+            ith_D0      : numpy.ndarray | torch.Tensor          = ith_IC[0];
+            ith_V0      : numpy.ndarray | torch.Tensor          = ith_IC[1];
+            assert isinstance(ith_D0, (numpy.ndarray, torch.Tensor));
+            assert type(ith_V0) is type(ith_D0);
+            assert ith_D0.shape == (self.n_z,) and ith_V0.shape == (self.n_z,);
+            assert isinstance(ith_t_Grid, (numpy.ndarray, torch.Tensor));
+            assert len(ith_t_Grid.shape) == 1;
+            if ith_t_Grid.shape[0] < 1:
+                raise ValueError("rollout grid must be nonempty");
+
+        # A CUDA batch cannot include CPU or NumPy initial states.
+        first_is_cuda : bool = (n_param > 0 and isinstance(IC[0][0], torch.Tensor)
+                                and IC[0][0].device.type == "cuda");
+        if any((isinstance(ith_IC[0], torch.Tensor) and ith_IC[0].device.type == "cuda")
+               != first_is_cuda for ith_IC in IC):
+            raise ValueError("CUDA initial states cannot be mixed with CPU or NumPy initial states");
 
 
-        # -----------------------------------------------------------------------------------------
         # Fetch coefficient dictionaries for the passed parameters.
-        # -----------------------------------------------------------------------------------------
-
         coefs_list : list[dict[str, torch.Tensor]] = self._coefs_for_params(params = params, sample = sample);
 
 
         # -----------------------------------------------------------------------------------------
-        # Loop through parameter combinations.
+        # CUDA path: Batch up time windows and make a single RK4_affine_batched call.
+        # -----------------------------------------------------------------------------------------
+
+        if first_is_cuda:
+            state_device  : torch.device       = IC[0][0].device;
+            state_dtype   : torch.dtype        = IC[0][0].dtype;
+            D0            : list[torch.Tensor] = [];
+            V0            : list[torch.Tensor] = [];
+            Tensor_t_Grid : list[torch.Tensor] = [];
+            lengths       : list[int]          = [];
+            K_list        : list[torch.Tensor] = [];
+            C_list        : list[torch.Tensor] = [];
+            b_list        : list[torch.Tensor] = [];
+
+            # Collect each window's inputs without detaching states or coefficients.
+            for i in range(n_param):
+                D0_i : torch.Tensor = IC[i][0];
+                V0_i : torch.Tensor = IC[i][1];
+
+                # Make sure the i'th displacement, velocity have the correct device, dtype
+                if (D0_i.device != state_device or 
+                    V0_i.device != state_device or
+                    D0_i.dtype  != state_dtype  or 
+                    V0_i.dtype  != state_dtype):
+                    raise ValueError("all CUDA initial states must share dtype and device");
+
+                # Map the i'th t_Grid to tensor, ensure it has the correct dtype.
+                Tensor_t_Grid_i : torch.Tensor = torch.as_tensor(t_Grid[i], device = state_device);
+                if Tensor_t_Grid_i.dtype != state_dtype:
+                    raise ValueError("CUDA time grids must have the latent-state dtype");
+
+                # Fetch i'th coefficients, ensure we can see K, C, and b.
+                ith_coefs : dict[str, torch.Tensor] = coefs_list[i];
+                assert isinstance(ith_coefs, dict) and set(ith_coefs.keys()) == {"K", "C", "b"};
+
+                # Map coefficients to tensor.
+                K_i : torch.Tensor = torch.as_tensor(ith_coefs["K"], device = state_device, dtype = state_dtype);
+                C_i : torch.Tensor = torch.as_tensor(ith_coefs["C"], device = state_device, dtype = state_dtype);
+                b_i : torch.Tensor = torch.as_tensor(ith_coefs["b"], device = state_device, dtype = state_dtype).reshape(-1);
+
+                # Ensure K, C are (n_z x n_z) matrices and b_i is a n_z element vector. 
+                assert K_i.shape == (self.n_z, self.n_z) and C_i.shape == K_i.shape;
+                assert b_i.shape == (self.n_z,);
+
+                # Package displacement, velocity, time grid, and coefficients for this parameter value.
+                D0.append(D0_i);
+                V0.append(V0_i);
+                Tensor_t_Grid.append(Tensor_t_Grid_i);
+                lengths.append(Tensor_t_Grid_i.shape[0]);
+                K_list.append(K_i);
+                C_list.append(C_i);
+                b_list.append(b_i);
+
+            # Pad times so that all Tensor_t_Grid entries have the same length. To do this, we 
+            # repeat each final valid time in the padding.
+            max_length : int = max(lengths);
+            padded_t_Grid : torch.Tensor = torch.stack([
+                torch.cat((grid, grid[-1].expand(max_length - length)))
+                for grid, length in zip(Tensor_t_Grid, lengths)
+            ], dim = 1); # [T_max, B]
+            
+            # Form the lengths vector (whose i'th element specifies the number of valid time values
+            # in padded_t_Grid[i, :].
+            lengths_tensor : torch.Tensor = torch.tensor(lengths, dtype = torch.long, device = state_device); # [B]
+            
+            # Stack displacements, velocities.
+            D0_batch       : torch.Tensor = torch.stack(D0); # [B, n_z]
+            V0_batch       : torch.Tensor = torch.stack(V0); # [B, n_z]
+
+            # Determine K, C, and b at each RK4 stage. In the Damped Spring model, these 
+            # coefficients are constant, so we simply have to expand K, C, and b acrossthe stages. 
+            n_steps : int = max_length - 1;
+            K : torch.Tensor = torch.stack(K_list).expand(n_steps, 3, -1, -1, -1).contiguous(); # [T_max-1, 3, B, n_z, n_z]
+            C : torch.Tensor = torch.stack(C_list).expand(n_steps, 3, -1, -1, -1).contiguous(); # [T_max-1, 3, B, n_z, n_z]
+            b : torch.Tensor = torch.stack(b_list).expand(n_steps, 3, -1, -1).contiguous();     # [T_max-1, 3, B, n_z]
+
+            # Integrate each IC forward using the batched RK4 solver.
+            D, V = RK4_affine_batched(
+                y0      = D0_batch,
+                Dy0     = V0_batch,
+                t_grid  = padded_t_Grid,
+                lengths = lengths_tensor,
+                K       = K,
+                C       = C,
+                b       = b);
+
+            # Return only valid frames, with gradients through states and native coefficients.
+            return [[D[:length, i], V[:length, i]] for i, length in enumerate(lengths)];
+
+
+        # -----------------------------------------------------------------------------------------
+        # CPU path: independent RK4 solves for each parameter value.
         # -----------------------------------------------------------------------------------------
 
         Z : list[list[numpy.ndarray | torch.Tensor]] = [];
@@ -547,17 +669,12 @@ class DampedSpring(InterpolatableLatentDynamics):
             ith_IC     : list[numpy.ndarray | torch.Tensor]      = IC[i];
             ith_t_Grid : numpy.ndarray | torch.Tensor            = t_Grid[i];
 
-            # Set up the i'th single-parameter solve.
+            # Set up the i'th single-parameter solve. Shared checks above validate the inputs.
             assert isinstance(ith_coefs, dict) and set(ith_coefs.keys()) == {"K", "C", "b"};
-            assert isinstance(ith_IC, list) and len(ith_IC) == 2;
             if(isinstance(ith_t_Grid, torch.Tensor)):
                 ith_t_Grid = ith_t_Grid.detach().cpu().numpy();
-            assert len(ith_t_Grid.shape) == 1;
             ith_D0 : numpy.ndarray | torch.Tensor = ith_IC[0];
             ith_V0 : numpy.ndarray | torch.Tensor = ith_IC[1];
-            assert len(ith_D0.shape) == 1 and ith_D0.shape[0] == self.n_z;
-            assert len(ith_V0.shape) == 1 and ith_V0.shape[0] == self.n_z;
-            assert ith_D0.shape == ith_V0.shape;
 
             # Fetch native coefficients and match their backend/device/dtype to the initial condition.
             K = ith_coefs["K"];

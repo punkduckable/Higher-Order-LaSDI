@@ -5,6 +5,7 @@
 from    __future__                  import  annotations;
 from    pathlib                     import  Path;
 import  os;
+import  time;
 
 import  numpy;
 import  matplotlib;
@@ -24,6 +25,15 @@ LOGGER = logging.getLogger(__name__);
 # ---------------------------------------------------------------------------------------------
 # internal helpers 
 # ---------------------------------------------------------------------------------------------
+
+def _default_figures_dir(file_prefix : str) -> Path:
+    """Return a run-specific figure directory for a standalone animation call."""
+
+    project_dir     : Path  = Path(__file__).resolve().parents[3];
+    date_str        : str   = time.strftime("%m_%d_%H_%M_%S", time.localtime());
+    run_ID          : str   = "%s_%s_%d" % (Path(file_prefix).name, date_str, os.getpid());
+    return project_dir / "Outputs" / run_ID / "Figures";
+
 
 @contextmanager
 def _agg_backend():
@@ -552,8 +562,9 @@ def make_solution_movies(   U_True          : numpy.ndarray,
     T : numpy.ndarray, shape = (N_t)
         i'th element holds the value of the i'th time step.
 
-    save_dir : str
-        Directory in which to write the resulting ``.mp4`` files.
+    save_dir : str | Path | None
+        Directory in which to write the resulting ``.mp4`` files. If None, create a standalone
+        run directory at ``<project>/Outputs/<fname_prefix>_<time>_<pid>/Figures``.
     
     fname_prefix : str
         Prefix for the filenames (e.g. *prefix*`_True.mp4`).
@@ -618,10 +629,9 @@ def make_solution_movies(   U_True          : numpy.ndarray,
     N_t, n_comp, N_x = U_True.shape;
     assert n_comp in (1, 2, 3),                 "n_comp = %s" % n_comp;
     
-    # Default save directory: <Higher-Order-LaSDI>/Figures (independent of CWD).
+    # Standalone calls use a new run directory. Analysis supplies the trainer's figure directory.
     if save_dir is None:
-        project_dir = Path(__file__).resolve().parents[3];
-        save_dir = project_dir / "Figures";
+        save_dir = _default_figures_dir(fname_prefix);
     save_dir = Path(save_dir).expanduser().resolve();
     save_dir.mkdir(parents = True, exist_ok = True);
 
@@ -752,7 +762,8 @@ def Animate_2D_Grid_Scalar( U           : numpy.ndarray,
         Time stamps corresponding to the frames.
 
     save_dir : str
-        Directory where the MP4 is saved. Defaults to '<project>/Figures/Burgers2D'.
+        Directory where the MP4 is saved. If None, use a standalone run directory at
+        ``<project>/Outputs/<fname_stem>_<time>_<pid>/Figures``.
 
     fname : str
         Output movie file name.
@@ -833,7 +844,7 @@ def Animate_2D_Grid_Scalar( U           : numpy.ndarray,
 
     # Save output
     if save_dir is None:
-        save_dir = os.path.join(os.path.dirname(os.path.abspath(os.path.pardir)), "Figures", "Burgers2D");
+        save_dir = str(_default_figures_dir(Path(fname).stem));
     os.makedirs(save_dir, exist_ok = True);
     out_path = os.path.join(save_dir, fname);
     ani.save(out_path, writer = FFMpegWriter(fps = fps, codec = "libx264"));

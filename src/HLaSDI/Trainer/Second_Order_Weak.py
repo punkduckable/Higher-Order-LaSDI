@@ -145,12 +145,13 @@ class Second_Order_Weak(Second_Order_Rollout):
         - Latent dynamics/coefficient/stability loss evaluation via `latent_dynamics.compute_losses(...)`
         - Higher-order consistency losses (e.g., chain-rule and consistency penalties)
         - Optional rollout and IC-rollout losses (curriculum-controlled)
+        - Checkpoint selection using the current loss before the optimizer update
         - Back-propagation + gradient clipping + optimizer step
 
         **Checkpointing (important)**
 
-        When a new best epoch is found within the round, this method calls
-        `Trainer._Save_Checkpoint(...)` to snapshot:
+        When an eligible epoch improves the loss, this method saves the scored state before
+        backward and the optimizer update. `Trainer._Save_Checkpoint(...)` stores:
 
         - EncoderDecoder weights
         - the LatentDynamics state, including native training coefficient dictionaries
@@ -215,9 +216,9 @@ class Second_Order_Weak(Second_Order_Rollout):
         # IMPORTANT: Calculate rollout proportions using epochs within CURRENT round (not accumulated restart_iter).
         # This ensures rollout starts small after each greedy sampling and gradually increases.
         n_train                 : int               = self.param_space.n_train();
-        epochs_in_round         : int               = 0;  # Will be updated each iteration
-        p_rollout               : float             = min(self.max_p_rollout,    self.p_rollout_init    + self.dp_per_update   *(epochs_in_round//self.rollout_update_freq));
-        p_IC_rollout            : float             = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(epochs_in_round//self.IC_rollout_update_freq));
+        step_in_round           : int               = 0;  # Zero-based count, reset for each training round.
+        p_rollout               : float             = min(self.max_p_rollout,    self.p_rollout_init    + self.dp_per_update   *(step_in_round//self.rollout_update_freq));
+        p_IC_rollout            : float             = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(step_in_round//self.IC_rollout_update_freq));
         best_loss               : float             = numpy.inf;                    # Lowest final-curriculum loss in this round.
         checkpoint_saved        : bool              = False;                        # Ensure the eligible window produces a checkpoint.
 
@@ -240,16 +241,11 @@ class Second_Order_Weak(Second_Order_Rollout):
             for i in range(n_train)
         ];
 
-        # IC rollout setup
-        if(self.loss_weights['IC_rollout'] > 0 and p_IC_rollout > 0):
-            timer : float = time.perf_counter();
-
-            t_Grid_IC_rollout, n_IC_rollout_frames, U_IC_Rollout_Targets = self._IC_rollout_setup(  t            = t_Train_device, 
-                                                                                                    p_IC_rollout = p_IC_rollout);
-            self._cache_metric("time/IC_Rollout/Setup", time.perf_counter() - timer);
-
         # -----------------------------------------------------------------------------------------
         # Run the iterations!
+
+        if profiler is not None:
+            profiler.step();  # End round setup before profiling an epoch.
 
         for iter in range(start_iter, end_iter):
             step_timer : float = time.perf_counter();
@@ -259,15 +255,15 @@ class Second_Order_Weak(Second_Order_Rollout):
 
             # -------------------------------------------------------------------------------------
             # Warmup the learning rate for the first few epochs after greedy sampling.
-            # NOTE: epochs_in_round will be recalculated later for rollout updates.
+            # Count completed updates before applying the round-local schedules.
 
-            epochs_in_round     : int = iter - start_iter;  # Progress within current training round
-            if self.warmup_epochs > 0 and epochs_in_round < self.warmup_epochs:
+            step_in_round     : int = iter - start_iter;  # Completed optimizer updates in this round.
+            if self.warmup_epochs > 0 and step_in_round < self.warmup_epochs:
                 # Reduce LR for warmup period
-                warmup_scale = 0.1 + 0.9 * (float(epochs_in_round) / float(self.warmup_epochs));
+                warmup_scale = 0.1 + 0.9 * (float(step_in_round) / float(self.warmup_epochs));
                 for param_group in self.optimizer.param_groups:
                     param_group['lr'] = self.lr * warmup_scale;
-                LOGGER.info("Warmup: LR scaled to %.6f (epoch %d/%d in round)" % (self.lr * warmup_scale, epochs_in_round, end_iter - start_iter));
+                LOGGER.info("Warmup: LR scaled to %.6f (epoch %d/%d in round)" % (self.lr * warmup_scale, step_in_round, end_iter - start_iter));
             else:
                 # Restore full LR
                 for param_group in self.optimizer.param_groups:
@@ -276,38 +272,21 @@ class Second_Order_Weak(Second_Order_Rollout):
 
             # -------------------------------------------------------------------------------------
             # Check if we need to update p_rollout (curriculum over horizon length).
-            # NOTE: Use epochs_in_round (not iter) to reset rollout progression each training round.
+            # NOTE: Use step_in_round (not iter) to reset rollout progression each training round.
 
-            if(self.loss_weights['rollout'] > 0 and epochs_in_round > 0 and ((epochs_in_round % self.rollout_update_freq) == 0)):
-                p_rollout = min(self.max_p_rollout, self.p_rollout_init + self.dp_per_update*(epochs_in_round//self.rollout_update_freq));
-                LOGGER.info("p_rollout is now %f (epoch %d/%d in current round)" % (p_rollout, epochs_in_round, end_iter - start_iter));
+            if(self.loss_weights['rollout'] > 0 and step_in_round > 0 and ((step_in_round % self.rollout_update_freq) == 0)):
+                p_rollout = min(self.max_p_rollout, self.p_rollout_init + self.dp_per_update*(step_in_round//self.rollout_update_freq));
+                LOGGER.info("p_rollout is now %f (epoch %d/%d in current round)" % (p_rollout, step_in_round, end_iter - start_iter));
 
 
             # -------------------------------------------------------------------------------------
             # Check if we need to update IC rollout parameters
-            # NOTE: Use epochs_in_round (not iter) to reset IC rollout progression each training round
+            # NOTE: Use step_in_round (not iter) to reset IC rollout progression each training round
 
-            if(self.loss_weights['IC_rollout'] > 0 and epochs_in_round > 0 and ((epochs_in_round % self.IC_rollout_update_freq) == 0)):
-                timer : float = time.perf_counter();
-
-                # Recalculate p_IC_rollout based on progress within current round
-                p_IC_rollout   = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(epochs_in_round//self.IC_rollout_update_freq));
-
-                LOGGER.info("p_IC_rollout is now %f (epoch %d/%d in current round)" % (p_IC_rollout, epochs_in_round, end_iter - start_iter));
-
-                # Setup IC rollout time grids and targets
-                if(p_IC_rollout > 0):
-                    t_Grid_IC_rollout, n_IC_rollout_frames, U_IC_Rollout_Targets = self._IC_rollout_setup(  t            = t_Train_device, 
-                                                                                                            p_IC_rollout = p_IC_rollout);
-                
-                self._cache_metric("time/IC_Rollout/Setup", time.perf_counter() - timer);
-
-
-            # -------------------------------------------------------------------------------------
-            # Zero gradients.
-            
-            self.optimizer.zero_grad();
-            LOGGER.debug("Zeroed gradients for iteration %d" % (iter + 1));
+            if(self.loss_weights['IC_rollout'] > 0 and step_in_round > 0 and ((step_in_round % self.IC_rollout_update_freq) == 0)):
+                # Recalculate the proportion; the loss helper selects its own time prefixes.
+                p_IC_rollout = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(step_in_round//self.IC_rollout_update_freq));
+                LOGGER.info("p_IC_rollout is now %f (epoch %d/%d in current round)" % (p_IC_rollout, step_in_round, end_iter - start_iter));
 
 
             # -------------------------------------------------------------------------------------
@@ -523,7 +502,7 @@ class Second_Order_Weak(Second_Order_Rollout):
                 LD_losses : LD_Loss_Container = self.latent_dynamics.compute_losses(
                                                             Latent_States    = Latent_States,
                                                             t_Grid           = t_Train_device,
-                                                            step             = iter,
+                                                            step_in_round    = step_in_round,
                                                             params           = self.param_space.train_space);
 
             # Cache metrics
@@ -545,151 +524,16 @@ class Second_Order_Weak(Second_Order_Rollout):
                 timer : float = time.perf_counter();
                 LOGGER.debug("Rollout Loss (Autoencoder_Pair) - start");
 
-                # For each training parameter combination, randomly select a small number of
-                # rollable start frames, rollout each one on the *true* absolute time grid,
-                # and compare full trajectories (no interpolation / no random target points).
-                for i in range(n_train):
-                    t_i   : torch.Tensor = t_Train_device[i];
-                    n_t_i : int          = t_i.shape[0];
-                    if n_t_i < 2:
-                        continue;
-
-                    # Rollout duration for this parameter combination.
-                    t_i_np : numpy.ndarray = t_Train_np[i];
-                    t0  : float = float(t_i_np[0]);
-                    tf  : float = float(t_i_np[-1]);
-                    dur : float = float(p_rollout * (tf - t0));
-                    if dur <= 0.0:
-                        continue;
-
-                    # Find the set of rollable frames.
-                    rollable    = numpy.where(t_i_np + dur <= tf)[0];
-                    if rollable.size == 0:
-                        continue;
-                    
-                    # Pick out which frames we will roll out.
-                    n_roll_i  = min(int(self.n_rollouts), int(rollable.size));
-                    start_idx = numpy.random.choice(rollable, size = n_roll_i, replace = False);
-
-                    param_i = self.param_space.train_space[i, :].reshape(1, -1);
-
-                    Z_D_i : torch.Tensor = Latent_States[i][0];
-                    Z_V_i : torch.Tensor = Latent_States[i][1];
-                    D_i   : torch.Tensor = U_Train_device[i][0];
-                    V_i   : torch.Tensor = U_Train_device[i][1];
-
-                    # Set up buffers to hold rolled out Z's (along with the associated latent and
-                    # FOM targets) and associated bookkeeping.  We decode once per parameter by
-                    # concatenating all rollout windows, then split the decoded output back into
-                    # windows before computing the per-window mean losses.
-                    Z_D_pred_windows : list[torch.Tensor] = [];
-                    Z_V_pred_windows : list[torch.Tensor] = [];
-                    Z_D_tgt_windows  : list[torch.Tensor] = [];
-                    Z_V_tgt_windows  : list[torch.Tensor] = [];
-                    D_tgt_windows    : list[torch.Tensor] = [];
-                    V_tgt_windows    : list[torch.Tensor] = [];
-                    lengths          : list[int]          = [];
-                    
-                    # Cycle through the frames we plan to rollout.
-                    for k in start_idx:
-                        k_int           : int   = int(k);
-                        t_start         : float = float(t_i_np[k_int]);
-                        t_end_target    : float = t_start + dur;
-
-                        # Find j: index of time closest to t_end_target; the time closest to 
-                        # t_end_target will have the smallest absolute distance from 
-                        # t_end_target, so j for which t_i_np[j] - t_end_target is smallest
-                        # is the index we want. Ensure j > k when possible.
-                        j_int = int(numpy.argmin(numpy.abs(t_i_np - t_end_target)));
-                        if j_int < k_int:
-                            j_int = k_int;
-                        if j_int == k_int and (k_int + 1) < n_t_i:
-                            j_int = k_int + 1;
-
-                        # Pick out the times we will rollout over (we do this with the np 
-                        # time grid since simulate uses CPU).
-                        t_win_np : numpy.ndarray = t_i_np[k_int:(j_int + 1)];
-
-                        # Fetch the targets
-                        Z_D_tgt : torch.Tensor = Z_D_i[k_int:(j_int + 1), :];
-                        Z_V_tgt : torch.Tensor = Z_V_i[k_int:(j_int + 1), :];
-                        D_tgt   : torch.Tensor = D_i[k_int:(j_int + 1), ...];
-                        V_tgt   : torch.Tensor = V_i[k_int:(j_int + 1), ...];
-                        Z_D_tgt_windows.append(Z_D_tgt);
-                        Z_V_tgt_windows.append(Z_V_tgt);
-                        D_tgt_windows.append(D_tgt);
-                        V_tgt_windows.append(V_tgt);
-
-                        # Get the model's prediction (in the latent space)
-                        Z_D0 : torch.Tensor = Z_D_i[k_int, :];
-                        Z_V0 : torch.Tensor = Z_V_i[k_int, :];
-
-                        with self._profile_region("HLaSDI/rollout_loss/simulate"):
-                            Z_pred_all : list[list[torch.Tensor]] = self.latent_dynamics.simulate(
-                                IC          = [[Z_D0, Z_V0]],
-                                t_Grid      = [t_win_np],
-                                params      = param_i,
-                                time_domain = [t_i_np]);
-                        Z_D_pred = Z_pred_all[0][0];
-                        Z_V_pred = Z_pred_all[0][1];
-                        assert Z_D_pred.ndim == 2 and Z_V_pred.ndim == 2;
-                        assert Z_D_pred.shape[0] == Z_V_pred.shape[0] == t_win_np.shape[0];
-                        Z_D_pred_windows.append(Z_D_pred);
-                        Z_V_pred_windows.append(Z_V_pred);
-                        lengths.append(Z_D_pred.shape[0]);
-
-                    # Decode all rollout windows for this parameter in one batched call.
-                    assert len(Z_D_pred_windows) == len(Z_V_pred_windows) == len(Z_D_tgt_windows) == len(Z_V_tgt_windows) == len(D_tgt_windows) == len(V_tgt_windows) == len(lengths) == n_roll_i;
-                    Z_D_pred_cat : torch.Tensor = torch.cat(Z_D_pred_windows, dim = 0);
-                    Z_V_pred_cat : torch.Tensor = torch.cat(Z_V_pred_windows, dim = 0);
-                    assert Z_D_pred_cat.shape[0] == Z_V_pred_cat.shape[0] == sum(lengths);
-                    with self._profile_region("HLaSDI/rollout_loss/decode"):
-                        D_pred_cat, V_pred_cat = encoder_decoder_device.Decode(Z_D_pred_cat, Z_V_pred_cat);
-                    assert D_pred_cat.shape[0] == V_pred_cat.shape[0] == Z_D_pred_cat.shape[0];
-
-                    # Compute losses window-by-window to preserve the old per-rollout weighting.
-                    loss_ROM_i_D : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-                    loss_ROM_i_V : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-                    loss_FOM_i_D : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-                    loss_FOM_i_V : torch.Tensor = torch.zeros(1, dtype = torch.float32, device = device);
-                    offset       : int          = 0;
-                    for len_i, Z_D_tgt, Z_V_tgt, D_tgt, V_tgt, Z_D_pred, Z_V_pred in zip(lengths, Z_D_tgt_windows, Z_V_tgt_windows, D_tgt_windows, V_tgt_windows, Z_D_pred_windows, Z_V_pred_windows):
-                        D_pred = D_pred_cat[offset:(offset + len_i), ...];
-                        V_pred = V_pred_cat[offset:(offset + len_i), ...];
-                        offset += len_i;
-
-                        assert Z_D_tgt.shape[0] == Z_V_tgt.shape[0] == D_tgt.shape[0] == V_tgt.shape[0] == Z_D_pred.shape[0] == Z_V_pred.shape[0] == D_pred.shape[0] == V_pred.shape[0];
-
-                        diff_Z_D = Z_D_tgt - Z_D_pred;
-                        diff_Z_V = Z_V_tgt - Z_V_pred;
-                        diff_D   = D_pred - D_tgt;
-                        diff_V   = V_pred - V_tgt;
-
-                        if self.loss_types['rollout'] == "MSE":
-                            loss_ROM_i_D = loss_ROM_i_D + torch.mean(diff_Z_D**2);
-                            loss_ROM_i_V = loss_ROM_i_V + torch.mean(diff_Z_V**2);
-                            loss_FOM_i_D = loss_FOM_i_D + torch.mean(diff_D**2);
-                            loss_FOM_i_V = loss_FOM_i_V + torch.mean(diff_V**2);
-                        elif self.loss_types['rollout'] == "MAE":
-                            loss_ROM_i_D = loss_ROM_i_D + torch.mean(torch.abs(diff_Z_D));
-                            loss_ROM_i_V = loss_ROM_i_V + torch.mean(torch.abs(diff_Z_V));
-                            loss_FOM_i_D = loss_FOM_i_D + torch.mean(torch.abs(diff_D));
-                            loss_FOM_i_V = loss_FOM_i_V + torch.mean(torch.abs(diff_V));
-                        else:
-                            raise ValueError("Invalid rollout loss type: %s" % self.loss_types['rollout']);
-                    assert offset == D_pred_cat.shape[0];
-
-                    # Normalize losses based on number of rollouts.
-                    rollout_ROM_D_loss_ith_param = loss_ROM_i_D / float(n_roll_i);
-                    rollout_ROM_V_loss_ith_param = loss_ROM_i_V / float(n_roll_i);
-                    rollout_FOM_D_loss_ith_param = loss_FOM_i_D / float(n_roll_i);
-                    rollout_FOM_V_loss_ith_param = loss_FOM_i_V / float(n_roll_i);
-
-                    # Update total.
-                    loss_rollout_ROM_D += rollout_ROM_D_loss_ith_param;
-                    loss_rollout_ROM_V += rollout_ROM_V_loss_ith_param;
-                    loss_rollout_FOM_D += rollout_FOM_D_loss_ith_param;
-                    loss_rollout_FOM_V += rollout_FOM_V_loss_ith_param;
+                # Keep sampling and loss weighting shared across the strong and weak trainers.
+                (loss_rollout_ROM_D, loss_rollout_ROM_V,
+                 loss_rollout_FOM_D, loss_rollout_FOM_V) = self._rollout_losses(
+                    Latent_States=Latent_States,
+                    U_Train_device=U_Train_device,
+                    t_Train_device=t_Train_device,
+                    t_Train_np=t_Train_np,
+                    encoder_decoder_device=encoder_decoder_device,
+                    p_rollout=p_rollout,
+                    device=device);
 
                 # Store total rollout loss.
                 self._cache_metric('loss/rollout/ROM/D/total', loss_rollout_ROM_D.detach());
@@ -708,76 +552,15 @@ class Second_Order_Weak(Second_Order_Rollout):
                 timer : float = time.perf_counter();
                 LOGGER.debug("IC Rollout Loss (Autoencoder_Pair) - start");
 
-                # Cycle through the training examples for IC rollout
-                for i in range(n_train):
-                    # Fetch the FOM initial conditions for this combination of parameters
-                    param_i           : numpy.ndarray             = self.param_space.train_space[i, :];
-                    FOM_IC_i          : list[numpy.ndarray]       = self.physics.initial_condition(param_i);
-                    
-                    # Convert to tensors and reshape for encoding
-                    D_IC_i            : torch.Tensor              = torch.tensor(FOM_IC_i[0], dtype = torch.float32, device = device).reshape((1,) + FOM_IC_i[0].shape);
-                    V_IC_i            : torch.Tensor              = torch.tensor(FOM_IC_i[1], dtype = torch.float32, device = device).reshape((1,) + FOM_IC_i[1].shape);
-                    if self.has_normalization():
-                        D_IC_i = self.normalize(D_IC_i, 0);
-                        V_IC_i = self.normalize(V_IC_i, 1);
-                    
-                    # Encode the FOM initial conditions
-                    Z_D_IC_i, Z_V_IC_i = encoder_decoder_device.Encode(D_IC_i, V_IC_i);
-                    Z_D_IC_i = Z_D_IC_i.reshape(-1);
-                    Z_V_IC_i = Z_V_IC_i.reshape(-1);
-                    
-                    # Simulate the latent dynamics forward in time
-                    with self._profile_region("HLaSDI/IC_rollout_loss/simulate"):
-                        Z_IC_Rollout_i    : list[list[torch.Tensor]]  = self.latent_dynamics.simulate(  
-                            IC          = [[Z_D_IC_i, Z_V_IC_i]],
-                            t_Grid      = [t_Grid_IC_rollout[i]],
-                            params      = param_i.reshape(1, -1),
-                            time_domain = [t_Train_np[i]]);
-                    
-                    # Extract the predicted trajectory
-                    Z_D_IC_Predict_i  : torch.Tensor              = Z_IC_Rollout_i[0][0];  # shape = (n_t_IC_rollout[i], n_z)
-                    Z_V_IC_Predict_i  : torch.Tensor              = Z_IC_Rollout_i[0][1];  # shape = (n_t_IC_rollout[i], n_z)
+                (loss_IC_rollout_Z_D, loss_IC_rollout_Z_V,
+                 loss_IC_rollout_D, loss_IC_rollout_V) = self._IC_rollout_losses(
+                    U_Train_device=U_Train_device,
+                    t_Train_device=t_Train_device,
+                    t_Train_np=t_Train_np,
+                    encoder_decoder_device=encoder_decoder_device,
+                    p_IC_rollout=p_IC_rollout,
+                    device=device);
 
-                    # Decode the predicted trajectory to get FOM predictions
-                    with self._profile_region("HLaSDI/IC_rollout_loss/decode"):
-                        D_IC_Predict_i, V_IC_Predict_i = encoder_decoder_device.Decode(Z_D_IC_Predict_i, Z_V_IC_Predict_i);
-                    
-                    # Get the corresponding FOM targets
-                    U_IC_Target_i     : list[torch.Tensor]        = U_IC_Rollout_Targets[i];
-                    D_IC_Target_i     : torch.Tensor              = U_IC_Target_i[0];  # shape = (n_t_IC_rollout[i], physics.Frame_Shape)
-                    V_IC_Target_i     : torch.Tensor              = U_IC_Target_i[1];  # shape = (n_t_IC_rollout[i], physics.Frame_Shape)
-
-                    # Encode the FOM targets for latent space comparison
-                    Z_D_IC_Target_i, Z_V_IC_Target_i = encoder_decoder_device.Encode(D_IC_Target_i, V_IC_Target_i);
-
-                    # Compute differences once
-                    diff_Z_D = Z_D_IC_Target_i - Z_D_IC_Predict_i;
-                    diff_Z_V = Z_V_IC_Target_i - Z_V_IC_Predict_i;
-                    diff_D = (D_IC_Target_i - D_IC_Predict_i);
-                    diff_V = (V_IC_Target_i - V_IC_Predict_i);
-                    
-                    # Compute losses from normalized differences
-                    if(self.loss_types['IC_rollout'] == "MSE"):
-                        IC_rollout_Z_D_loss_ith_param = torch.mean(diff_Z_D**2);
-                        IC_rollout_Z_V_loss_ith_param = torch.mean(diff_Z_V**2);
-                        IC_rollout_D_loss_ith_param = torch.mean(diff_D**2);
-                        IC_rollout_V_loss_ith_param = torch.mean(diff_V**2);
-                    elif(self.loss_types['IC_rollout'] == "MAE"):
-                        IC_rollout_Z_D_loss_ith_param = torch.mean(torch.abs(diff_Z_D));
-                        IC_rollout_Z_V_loss_ith_param = torch.mean(torch.abs(diff_Z_V));
-                        IC_rollout_D_loss_ith_param = torch.mean(torch.abs(diff_D));
-                        IC_rollout_V_loss_ith_param = torch.mean(torch.abs(diff_V));
-                    else:
-                        IC_rollout_Z_D_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                        IC_rollout_Z_V_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                        IC_rollout_D_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                        IC_rollout_V_loss_ith_param = torch.zeros(1, dtype = torch.float32, device = device);
-                    
-                    loss_IC_rollout_Z_D  += IC_rollout_Z_D_loss_ith_param;
-                    loss_IC_rollout_Z_V  += IC_rollout_Z_V_loss_ith_param;
-                    loss_IC_rollout_D    += IC_rollout_D_loss_ith_param;
-                    loss_IC_rollout_V    += IC_rollout_V_loss_ith_param;
-                    
                 # Store total IC rollout loss.
                 self._cache_metric('loss/IC_rollout/Z_D/total', loss_IC_rollout_Z_D.detach());
                 self._cache_metric('loss/IC_rollout/Z_V/total', loss_IC_rollout_Z_V.detach());
@@ -821,59 +604,14 @@ class Second_Order_Weak(Second_Order_Rollout):
 
 
             # -------------------------------------------------------------------------------------
-            # Backward Pass
-
-            timer : float = time.perf_counter();
-            LOGGER.debug("Backward Pass - start (iteration %d)" % (iter + 1));
-
-            #  Run back propagation and update the encoder_decoder parameters. 
-            # Note: optimizer.zero_grad() is already called at the start of the iteration (line 373)
-            with self._profile_region("HLaSDI/backward"):
-                loss.backward();
-
-            # Record the gradient in the LD and encoder_decoder
-            grad_sq_encoder_decoder = torch.zeros((), device = device);
-            for param in encoder_decoder_device.parameters():
-                if param.grad is not None:
-                    grad_sq_encoder_decoder = grad_sq_encoder_decoder + torch.sum(param.grad.detach()**2);
-            grad_sq_latent_dynamics = torch.zeros((), device = device);
-            for param in self.latent_dynamics.parameters():
-                if param.grad is not None:
-                    grad_sq_latent_dynamics = grad_sq_latent_dynamics + torch.sum(param.grad.detach()**2);
-            self._cache_metric("grad_norm/encoder_decoder/raw", torch.sqrt(grad_sq_encoder_decoder).detach());
-            self._cache_metric("grad_norm/latent_dynamics/raw", torch.sqrt(grad_sq_latent_dynamics).detach());
-
-            # Clip gradients to prevent explosion during latent dynamics rollout.
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                optimizer_parameters_list,
-                max_norm = self.gradient_clip,
-                foreach  = True,
-            )
-            detached_grad_norm = grad_norm.detach();
-            self._cache_metric("grad_norm/raw", detached_grad_norm);
-            clip_value = detached_grad_norm.new_tensor(self.gradient_clip);
-            self._cache_metric("grad_norm/actual", torch.minimum(detached_grad_norm, clip_value));
-                                    
-            # Log if gradient clipping activates (indicates potential instability)
-            if grad_norm > self.gradient_clip:
-                LOGGER.warning("Gradient norm %.2f exceeded threshold, clipped to %f (iter %d)" % (grad_norm, self.gradient_clip, iter + 1));
-            
-            LOGGER.debug("Backward Pass - backward() complete, calling optimizer.step()");
-            with self._profile_region("HLaSDI/optimizer_step"):
-                self.optimizer.step();
-            LOGGER.debug("Backward Pass - complete (iteration %d)" % (iter + 1));
-            self._cache_metric("time/backwards", time.perf_counter() - timer);
-            self._cache_metric("time/step", time.perf_counter() - step_timer);
-
-            # Flush cached tensors after the optimizer update. This performs one batched
-            # device-to-CPU scalar transfer for loss tracking, checkpoint decisions, and reporting,
-            flushed_metrics = self._flush_metrics_cache(iter + 1);
-            loss_value = flushed_metrics["loss/total"];
+            # Checkpoint
 
             # Compare checkpoints only after every enabled rollout curriculum has reached its
             # configured maximum. Losses before this point belong to an easier objective and are
             # intentionally excluded from the round's best-loss comparison.
-            if checkpoint_schedule.allows_checkpoint(epochs_in_round):
+            if checkpoint_schedule.allows_checkpoint(step_in_round):
+                # Read the current loss before the optimizer changes the model state.
+                loss_value : float = float(loss.detach().item());
                 if loss_value < best_loss:
                     LOGGER.info("Got a new lowest loss (%f) on epoch %d" % (loss_value, iter + 1));
                     self._Save_Checkpoint(encoder_decoder = encoder_decoder_device,
@@ -886,8 +624,72 @@ class Second_Order_Weak(Second_Order_Rollout):
                 LOGGER.debug(
                     "Skipping checkpoint before the final curriculum stage (round epoch %d/%d; "
                     "checkpointing starts at round epoch %d)"
-                    % (epochs_in_round + 1, checkpoint_schedule.round_epochs, checkpoint_schedule.first_eligible_offset + 1)
+                    % (step_in_round + 1, checkpoint_schedule.round_epochs, checkpoint_schedule.first_eligible_offset + 1)
                 );
+
+
+            # -------------------------------------------------------------------------------------
+            # Backward Pass
+
+            timer : float = time.perf_counter();
+            LOGGER.debug("Backward Pass - start (iteration %d)" % (iter + 1));
+
+            # Clear gradients from the previous epoch before computing new gradients.
+            self.optimizer.zero_grad(set_to_none=True);
+
+            # Compute gradients for the encoder-decoder and latent dynamics.
+            with self._profile_region("HLaSDI/backward"):
+                loss.backward();
+
+            # Record the raw gradient norms.
+            grad_sq_encoder_decoder = torch.zeros((), device = device);
+            for param in encoder_decoder_device.parameters():
+                if param.grad is not None:
+                    grad_sq_encoder_decoder = grad_sq_encoder_decoder + torch.sum(param.grad.detach()**2);
+            grad_sq_latent_dynamics = torch.zeros((), device = device);
+            for param in self.latent_dynamics.parameters():
+                if param.grad is not None:
+                    grad_sq_latent_dynamics = grad_sq_latent_dynamics + torch.sum(param.grad.detach()**2);
+            self._cache_metric("grad_norm/encoder_decoder/raw", torch.sqrt(grad_sq_encoder_decoder).detach());
+            self._cache_metric("grad_norm/latent_dynamics/raw", torch.sqrt(grad_sq_latent_dynamics).detach());
+
+            # -------------------------------------------------------------------------------------
+            # Clip gradients
+
+            # Clip gradients to prevent explosion during latent dynamics rollout.
+            grad_norm : torch.Tensor = torch.nn.utils.clip_grad_norm_(
+                optimizer_parameters_list,
+                max_norm = self.gradient_clip,
+                foreach  = True,
+            );
+
+            # Record the gradient norm before and after clipping.
+            detached_grad_norm  : torch.Tensor  = grad_norm.detach();
+            clip_value          : torch.Tensor  = detached_grad_norm.new_tensor(self.gradient_clip);
+            self._cache_metric("grad_norm/raw", detached_grad_norm);
+            self._cache_metric("grad_norm/actual", torch.minimum(detached_grad_norm, clip_value));
+
+            # Log if gradient clipping activates (indicates potential instability)
+            if grad_norm > self.gradient_clip:
+                LOGGER.warning("Gradient norm %.2f exceeded threshold, clipped to %f (iter %d)" % (grad_norm, self.gradient_clip, iter + 1));
+
+            # -------------------------------------------------------------------------------------
+            # Optimizer step
+
+            with self._profile_region("HLaSDI/optimizer_step"):
+                self.optimizer.step();
+
+            # Record step time.
+            LOGGER.debug("Backward Pass - complete (iteration %d)" % (iter + 1));
+            self._cache_metric("time/backwards", time.perf_counter() - timer);
+            self._cache_metric("time/step", time.perf_counter() - step_timer);
+
+            # Flush all metrics once after the optimizer update. Batch the remaining scalar
+            # transfers and write losses, gradient norms, and timings in one JSONL row.
+            flushed_metrics : dict[str, float]  = self._flush_metrics_cache(iter + 1);
+            loss_value                         = flushed_metrics["loss/total"];
+
+
             # -------------------------------------------------------------------------------------
             # Report Results from this iteration 
 

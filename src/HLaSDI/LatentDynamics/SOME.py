@@ -12,7 +12,7 @@ from    HLaSDI.LatentDynamics.LatentDynamics    import  LatentDynamics, LD_Loss_
 from    HLaSDI.Schemas                          import  SOMELatentDynamicsConfig, WeakSOMELatentDynamicsConfig, SOMELatentDynamicsSettings;
 from    HLaSDI.EncoderDecoder                   import  MultiLayerPerceptron;
 from    HLaSDI.Utilities.FiniteDifference       import  Derivative1_Order4, Derivative1_Order2_NonUniform;
-from    HLaSDI.Utilities.SecondOrderSolvers     import  RK4;
+from    HLaSDI.Utilities.SecondOrderSolvers     import  RK4, RK4_affine_batched;
 from    HLaSDI.Utilities.Statistics             import  tensor_statistics;
 
 
@@ -94,7 +94,6 @@ class SOME(LatentDynamics):
         self.activations        : list[str]     = [sub.activations]*len(self.hidden_widths) if isinstance(sub.activations, str) else sub.activations;
         self.coef_norm          : str           = sub.coef_norm
         self.use_biases         : bool          = sub.use_biases;
-        self.use_z_in_gate      : bool          = sub.use_z_in_gate;
         self.eps_engaged        : float         = sub.eps_engaged;
         self.use_mask           : bool          = sub.use_mask;
         self.mask_threshold     : float | None  = sub.mask_threshold;
@@ -102,7 +101,7 @@ class SOME(LatentDynamics):
         self.mask_update_freq   : int   | None  = sub.mask_update_freq;
 
         # Initialize the gate network.
-        input_dim   : int       = (n_p + 1 + 2*n_z) if self.use_z_in_gate else (n_p + 1);
+        input_dim   : int       = n_p + 1;
         widths      : list[int] = [input_dim] + self.hidden_widths + [self.n_experts_D + self.n_experts_V];
         self.w                  = MultiLayerPerceptron(widths = widths, activations = self.activations);
         with torch.no_grad():
@@ -273,7 +272,7 @@ class SOME(LatentDynamics):
         self, 
         Latent_States : list[list[torch.Tensor]],
         t_Grid        : list[torch.Tensor],
-        step          : int,
+        step_in_round : int,
         params        : numpy.ndarray | None = None,
     ) -> LD_Loss_Container:
         r"""
@@ -302,9 +301,11 @@ class SOME(LatentDynamics):
             The i'th element is a 1D tensor of shape (n_t(i)) holding the time grid for the i'th
             parameter combination.
 
-        step : int
-            The optimizer step number. This is used for periodic coefficient-mask updates when
-            masking is enabled.
+        step_in_round : int
+            Number of optimizer updates completed in the current training round. With masking 
+            enabled, prune at first_mask_step, then every mask_update_freq updates, before the 
+            next optimizer update. The schedule restarts each round; existing coefficient masks 
+            are retained.
 
         params : numpy.ndarray, shape = (n_param, n_p)
             Parameter rows used as inputs to the gate network.
@@ -363,7 +364,7 @@ class SOME(LatentDynamics):
         if self.use_mask:
             assert self.first_mask_step is not None;
             assert self.mask_update_freq is not None;
-            if step >= self.first_mask_step and (step - self.first_mask_step) % self.mask_update_freq == 0:
+            if step_in_round >= self.first_mask_step and (step_in_round - self.first_mask_step) % self.mask_update_freq == 0:
                 self._update_mask();
 
             # Record metrics
@@ -621,6 +622,8 @@ class SOME(LatentDynamics):
         The gate is evaluated at the RK stage time and parameter value, so the integrated system is
         generally non-autonomous even though each expert is affine in z. The model is
         deterministic, so `sample` is accepted for interface compatibility but ignored.
+        CUDA tensor initial states use one padded affine solve for all input windows;
+        CPU/NumPy initial states use the readable scalar RK4 implementation.
 
 
         -------------------------------------------------------------------------------------------
@@ -630,13 +633,15 @@ class SOME(LatentDynamics):
         IC : list[list[numpy.ndarray]] or list[list[torch.Tensor]], len = n_param
             i'th element is a two-element list `[D0, V0]`. Both `D0` and `V0` must be
             one-dimensional arrays/tensors of shape (n_z), holding the initial displacement and
-            velocity for the i'th parameter value.
+            velocity for the i'th parameter value. CUDA states must share device and dtype.
 
         t_Grid : list[numpy.ndarray] or list[torch.Tensor], len = n_param
-            i'th entry is a one-dimensional time grid of shape (n_t(i)).
+            i'th entry is a one-dimensional time grid of shape (n_t(i)). CUDA
+            grids must have the same dtype as the initial states.
 
         params: numpy.ndarray, shape = (n_param, n_p)
-            The i'th row holds the i'th combination of parameter values.
+            The i'th row holds the parameters for the i'th trajectory. Rows may
+            repeat when several rollout windows belong to one training parameter.
 
         time_domain : list[numpy.ndarray | torch.Tensor], len = n_param
             Full/reference time grids used to normalize the gate time input. This may differ from
@@ -650,11 +655,13 @@ class SOME(LatentDynamics):
         Returns
         -------------------------------------------------------------------------------------------
 
-        Z : list[list[numpy.ndarray]] or list[list[torch.Tensor]], len = n_parm
+        Z : list[list[numpy.ndarray]] or list[list[torch.Tensor]], len = n_param
             i'th element is `[D, V]`. Both `D` and `V` have shape (n_t(i), n_z).
         """
 
-        # Checks.
+        # -----------------------------------------------------------------------------------------
+        # Checks shared by the CUDA and scalar CPU paths.
+
         assert isinstance(params, numpy.ndarray);
         assert len(params.shape) == 2;
         assert params.shape[1] == self.n_p;
@@ -662,6 +669,113 @@ class SOME(LatentDynamics):
         assert isinstance(t_Grid, list) and isinstance(IC, list);
         assert len(IC) == n_param and len(t_Grid) == n_param;
         assert isinstance(time_domain, list) and len(time_domain) == n_param;
+        for i in range(n_param):
+            # Fetch the i'th IC, time domain, and time grid.
+            ith_IC          = IC[i]
+            ith_time_domain = time_domain[i]
+            ith_t_Grid      = t_Grid[i];
+
+            # Check ith IC
+            assert isinstance(ith_IC, list) and len(ith_IC) == 2;
+            D0, V0 = ith_IC;
+            assert isinstance(D0, (numpy.ndarray, torch.Tensor));
+            assert type(V0) is type(D0);
+            assert D0.shape == (self.n_z,) and V0.shape == (self.n_z,);
+
+            # Check i'th time domain/grid
+            assert isinstance(ith_time_domain, (numpy.ndarray, torch.Tensor));
+            assert isinstance(ith_t_Grid, (numpy.ndarray, torch.Tensor));
+            assert len(ith_t_Grid.shape) == 1;
+            assert len(ith_time_domain.shape) == 1;
+            if ith_t_Grid.shape[0] < 1 or ith_time_domain.shape[0] < 2:
+                raise ValueError("rollout grid must be nonempty and reference time domain must have at least two values");
+        
+        # Make sure all elements of IC use the same device type.
+        first_is_cuda : bool = (n_param > 0 and isinstance(IC[0][0], torch.Tensor)
+                                and IC[0][0].device.type == "cuda");
+        if any((isinstance(ith_IC[0], torch.Tensor) and ith_IC[0].device.type == "cuda")
+               != first_is_cuda for ith_IC in IC):
+            raise ValueError("CUDA initial states cannot be mixed with CPU or NumPy initial states");
+
+
+        # -----------------------------------------------------------------------------------------
+        # CUDA path: pad the windows, precompute affine stages, and solve as one batch.
+
+        if first_is_cuda:
+            state_device        : torch.device          = IC[0][0].device;
+            state_dtype         : torch.dtype           = IC[0][0].dtype;
+            D0                  : list[torch.Tensor]    = [];
+            V0                  : list[torch.Tensor]    = [];
+            Tensor_t_Grid       : list[torch.Tensor]    = [];
+            Tensor_time_domain  : list[torch.Tensor]    = [];
+            lengths             : list[int]             = [];
+
+            # Check CUDA-specific dtype/device constraints and collect the window inputs.
+            for i in range(n_param):
+                # Decompose i'th IC, make sure both are cuda tensors.
+                D0_i, V0_i = IC[i];
+                if (    not isinstance(D0_i, torch.Tensor)  or not isinstance(V0_i, torch.Tensor)
+                        or D0_i.device != state_device      or  V0_i.device != state_device
+                        or D0_i.dtype != state_dtype        or  V0_i.dtype != state_dtype):
+                    raise ValueError("all CUDA initial states must share dtype and device");
+
+                # Fetch the t_Grid, time_domain for this parameter, map them to tensors.
+                Tensor_t_Grid_i      : torch.Tensor = torch.as_tensor(t_Grid[i], device=state_device);
+                Tensor_time_domain_i : torch.Tensor = torch.as_tensor(time_domain[i], device=state_device);
+                if Tensor_t_Grid_i.dtype != state_dtype or Tensor_time_domain_i.dtype != state_dtype:
+                    raise ValueError("CUDA time grids must have the latent-state dtype");
+
+                # Record the validated initial states, grids, and window length.
+                D0.append(D0_i);
+                V0.append(V0_i);
+                Tensor_t_Grid.append(Tensor_t_Grid_i);
+                Tensor_time_domain.append(Tensor_time_domain_i);
+                lengths.append(Tensor_t_Grid_i.shape[0]);
+
+            # Determine the time window with the most time steps.
+            max_length  : int = max(lengths);
+
+            # Pad the t_Grids with time first, matching the affine solver layout.
+            padded_t_Grid : torch.Tensor = torch.stack([
+                torch.cat((grid, grid[-1].expand(max_length - length)))
+                for grid, length in zip(Tensor_t_Grid, lengths)
+            ], dim=1);  # [T_max, B]; padding repeats each final valid time.
+
+            # Batch up t_Grid lengths, parameters, initial times, time spans, and ICs.
+            lengths_tensor  : torch.Tensor  = torch.tensor(lengths, dtype = torch.long, device = state_device); # [B]
+            params_tensor   : torch.Tensor  = torch.as_tensor(params, dtype = state_dtype, device = state_device); # [B, n_p]
+            reference_t0    : torch.Tensor  = torch.stack([domain[0] for domain in Tensor_time_domain]); # [B]
+            reference_tf    : torch.Tensor  = torch.stack([domain[-1] for domain in Tensor_time_domain]); # [B]
+            reference_span  : torch.Tensor  = reference_tf - reference_t0; # [B]
+            if not bool(torch.all(reference_span > 0.0).item()):
+                raise ValueError("reference time domain must have a positive span");
+            D0_batch        : torch.Tensor  = torch.stack(D0); # [B, n_z]
+            V0_batch        : torch.Tensor  = torch.stack(V0); # [B, n_z]
+
+            # Fetch the effective K, C, and b matrices the RK4 solver will use.
+            K, C, b = self._precompute_affine_stage_coefficients(
+                t_grid              = padded_t_Grid,
+                lengths             = lengths_tensor,
+                params              = params_tensor,
+                reference_t0        = reference_t0,
+                reference_t_span    = reference_span,
+                state_dtype         = state_dtype);
+
+            # Execute the batched RK4 solve.
+            D, V = RK4_affine_batched(
+                y0      = D0_batch,
+                Dy0     = V0_batch,
+                t_grid  = padded_t_Grid,
+                lengths = lengths_tensor,
+                K       = K,
+                C       = C,
+                b       = b);
+
+            # Exclude padded frames without detaching valid trajectories.
+            return [[D[:length, i], V[:length, i]] for i, length in enumerate(lengths)];
+
+        # -----------------------------------------------------------------------------------------
+        # CPU path: independent scalar RK4 solves remain the readable reference.
 
         # Loop through parameter combinations.
         Z : list[list[numpy.ndarray | torch.Tensor]] = [];
@@ -672,51 +786,36 @@ class SOME(LatentDynamics):
             ith_params : numpy.ndarray                       = params[i, :];
             ith_time_domain : numpy.ndarray | torch.Tensor   = time_domain[i];
 
-            assert isinstance(ith_IC, list) and len(ith_IC) == 2;
+            # Map ith_t_Grid, ith_time_domain to numpy arrays if they are tensor.s
             if(isinstance(ith_t_Grid, torch.Tensor)):
                 ith_t_Grid = ith_t_Grid.detach().cpu().numpy();
             if(isinstance(ith_time_domain, torch.Tensor)):
                 ith_time_domain = ith_time_domain.detach().cpu().numpy();
-            assert len(ith_t_Grid.shape) == 1;
-            assert len(ith_time_domain.shape) == 1;
-            assert ith_time_domain.shape[0] >= 2;
+
+            # Fetch initial time, range for i'th parameter value.
             t0          : float = ith_time_domain[0];
             t_span      : float = ith_time_domain[-1] - ith_time_domain[0];
-            assert t_span > 0.0;
+            if not bool(t_span > 0.0):
+                raise ValueError("reference time domain must have a positive span");
             ith_Z0      : numpy.ndarray | torch.Tensor = ith_IC[0];
             ith_dZ_dt0  : numpy.ndarray | torch.Tensor = ith_IC[1];
-            assert(isinstance(ith_Z0, (numpy.ndarray, torch.Tensor)))
-            assert(type(ith_dZ_dt0) == type(ith_Z0))
-            assert len(ith_Z0.shape) == 1       and ith_Z0.shape[0]     == self.n_z;
-            assert len(ith_dZ_dt0.shape) == 1   and ith_dZ_dt0.shape[0] == self.n_z;
-
             # Define the right-hand side in either NumPy or PyTorch. The solver backend follows the
-            # initial-condition backend; this preserves differentiability for tensor rollouts. When
-            # the gate is time/parameter-only, precompute its stage-time effective coefficients
-            # once and let the generic RK4 solver use a cheap closure.
+            # initial-condition backend; this preserves differentiability for tensor rollouts.
+            # The gate depends only on time and parameters, so precompute all stage-time effective
+            # coefficients for tensor rollouts before entering the RK4 loop.
             if isinstance(ith_Z0, numpy.ndarray):
                 def f(t : float, z : numpy.ndarray, dz_dt : numpy.ndarray) -> numpy.ndarray:
                     t_eval  : numpy.ndarray = numpy.asarray([t], dtype = ith_t_Grid.dtype);
                     RHS, _, _ = self._evaluate_rhs(Z = z.reshape(1, -1), dZ_dt = dz_dt.reshape(1, -1), t_Grid = t_eval, params = ith_params, t0 = t0, t_span = t_span);
                     return RHS.reshape(-1);
             else:
-                if self.use_z_in_gate == False:
-                    f = self._make_time_only_torch_rhs(
-                        t_Grid = ith_t_Grid,
-                        params = ith_params,
-                        t0     = t0,
-                        t_span = t_span,
-                        device = ith_Z0.device,
-                        dtype  = ith_Z0.dtype);
-                else:
-                    def f(t : float, z : torch.Tensor, dz_dt : torch.Tensor) -> torch.Tensor:
-                        param : torch.Tensor = next(self.w.parameters());
-                        gate_device = param.device
-                        gate_dtype  = param.dtype;
-
-                        t_eval  : torch.Tensor = torch.tensor([t], dtype = gate_dtype, device = gate_device);
-                        RHS, _, _  = self._evaluate_rhs(Z = z.reshape(1, -1), dZ_dt = dz_dt.reshape(1, -1), t_Grid = t_eval, params = ith_params, t0 = t0, t_span = t_span);
-                        return RHS.reshape(-1);
+                f = self._make_time_only_torch_rhs(
+                    t_Grid = ith_t_Grid,
+                    params = ith_params,
+                    t0     = t0,
+                    t_span = t_span,
+                    device = ith_Z0.device,
+                    dtype  = ith_Z0.dtype);
 
             # Solve the ODE for this single latent initial state.
             ith_Z, ith_dZ_dt = RK4(f = f, y0 = ith_Z0, Dy0 = ith_dZ_dt0, t_Grid = ith_t_Grid);
@@ -726,6 +825,140 @@ class SOME(LatentDynamics):
 
         # All done!
         return Z;
+
+
+    def _precompute_affine_stage_coefficients(
+            self,
+            t_grid           : torch.Tensor,
+            lengths          : torch.Tensor,
+            params           : torch.Tensor,
+            reference_t0     : torch.Tensor,
+            reference_t_span : torch.Tensor,
+            *,
+            state_dtype      : torch.dtype) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        r"""Precompute the affine RHS coefficients at every batched RK4 stage time.
+
+        The time/parameter-only gate is evaluated for all intervals in one call.
+        For each interval, stage axis 1 stores coefficients at its start,
+        midpoint, and end. The two midpoint RK4 evaluations share coefficients
+        but use different intermediate latent states.
+
+
+        -------------------------------------------------------------------------------------------
+        Arguments
+        -------------------------------------------------------------------------------------------
+
+        t_grid : torch.Tensor, shape = (T, B)
+            Padded, per-window time grids. Valid times increase strictly. If window i has
+            L_i = lengths[i] valid times, then t_grid[L_i:, i] repeats its final valid time,
+            t_grid[L_i - 1, i].
+
+        lengths : torch.Tensor, shape = (B,)
+            Integer number of valid time points in each window; lengths[i] is L_i.
+
+        params : torch.Tensor, shape = (B, n_p)
+            Parameter row for each rollout window; params[i, :] belongs to window i.
+
+        reference_t0 : torch.Tensor, shape = (B,)
+            Start of each *full* trajectory's time domain, not the window start.
+
+        reference_t_span : torch.Tensor, shape = (B,)
+            Positive span of each full trajectory's time domain. Gate times
+            are normalized as ``(stage_time - reference_t0) / reference_t_span``.
+
+        state_dtype : torch.dtype
+            Floating dtype of the latent states that will be integrated.
+            Effective coefficients are cast to this dtype.
+
+
+        -------------------------------------------------------------------------------------------
+        Returns
+        -------------------------------------------------------------------------------------------
+
+        K, C : torch.Tensor, shape = (T - 1, 3, B, n_z, n_z)
+            Effective displacement and velocity matrices for each interval. K[j, s, i, :, :]
+            belongs to interval j, stage s, and window i; s = 0, 1, or 2 selects the
+            start, midpoint, or end time. C has the same indexing convention.
+
+        b : torch.Tensor, shape = (T - 1, 3, B, n_z)
+            Effective affine bias at the same stage times. b[j, s, i, :] belongs to interval j,
+            stage s, and window i. The tensor is zero when expert biases are disabled.
+
+        For a padded interval j >= lengths[i] - 1, the masked step size is zero and all
+        three stage times equal t_grid[lengths[i] - 1, i]. Its K/C/b entries are therefore
+        the ordinary effective coefficients at that final valid time, not zeros. They are
+        still computed, but a finite RHS cannot change the state when RK4 uses h = 0.
+        If T = 1, there are no intervals and the returned tensors have a zero-length
+        interval dimension.
+
+        Outputs retain autograd connections to gate and expert parameters. Recompute them
+        on every training forward pass; do not detach or cache them across optimizer
+        updates. Value checks that synchronize a GPU remain the caller's responsibility.
+        """
+
+        # Checks
+        if t_grid.ndim != 2 or t_grid.shape[0] < 1:
+            raise ValueError("t_grid must have shape [T, B] with T >= 1");
+        batch_size : int = t_grid.shape[1];
+        n_times    : int = t_grid.shape[0];
+        if lengths.shape != (batch_size,) or lengths.dtype not in (torch.int32, torch.int64):
+            raise ValueError("lengths must have shape [B] and an integer dtype");
+        if params.shape != (batch_size, self.n_p):
+            raise ValueError("params must have shape [B, n_p]");
+        if reference_t0.shape != (batch_size,) or reference_t_span.shape != (batch_size,):
+            raise ValueError("reference_t0 and reference_t_span must have shape [B]");
+        if not t_grid.is_floating_point() or not params.is_floating_point():
+            raise ValueError("time grid and parameters must be floating tensors");
+        if any(t.device != t_grid.device for t in (lengths, params, reference_t0, reference_t_span)):
+            raise ValueError("all rollout inputs must share a device");
+        if reference_t0.dtype != t_grid.dtype or reference_t_span.dtype != t_grid.dtype:
+            raise ValueError("reference times must have the time grid dtype");
+        gate_param : torch.Tensor = next(self.w.parameters());
+        if gate_param.device != t_grid.device or self.unmasked_K.device != t_grid.device or self.unmasked_C.device != t_grid.device:
+            raise ValueError("SOME gate and experts must be on the rollout device");
+        if self.unmasked_b is not None and self.unmasked_b.device != t_grid.device:
+            raise ValueError("SOME biases must be on the rollout device");
+
+        # Return if there are no steps.
+        n_steps : int = n_times - 1;
+        if n_steps == 0:
+            empty_matrices : torch.Tensor = t_grid.new_empty((0, 3, batch_size, self.n_z, self.n_z), dtype=state_dtype);
+            empty_biases   : torch.Tensor = t_grid.new_empty((0, 3, batch_size, self.n_z), dtype=state_dtype);
+            return empty_matrices, empty_matrices.clone(), empty_biases;
+
+        # Construct stage times using the same t_n + h/2 and t_n + h arithmetic
+        # as scalar RK4, including on nonuniform grids. The mask sets h to zero
+        # on padded intervals without a GPU-to-CPU synchronization.
+        t_start : torch.Tensor = t_grid[:-1, :];                                        # [T-1, B]
+        active  : torch.Tensor = (torch.arange(n_steps, device=t_grid.device)[:, None]
+                                  < (lengths[None, :] - 1));                            # [T-1, B]
+        h       : torch.Tensor = torch.where(active, t_grid[1:, :] - t_start, 0);       # [T-1, B]
+        stage_times : torch.Tensor = torch.stack(
+            (t_start, t_start + h / 2, t_start + h), dim=1);                            # [T-1, 3, B]
+
+        # Build gate inputs: Compute scaled times and fetch parameter values
+        tau : torch.Tensor = ((stage_times - reference_t0[None, None, :])
+                              / reference_t_span[None, None, :]);                       # [T-1, 3, B]
+        param_grid : torch.Tensor = params[None, None, :, :].expand(
+            n_steps, 3, batch_size, self.n_p);                                          # [T-1, 3, B, n_p]
+        gate_inputs : torch.Tensor = torch.cat(
+            (tau.unsqueeze(-1), param_grid), dim=-1)                                    # [T-1, 3, B, n_p+1]
+        gate_inputs = gate_inputs.reshape(-1, self.n_p + 1).to(dtype=gate_param.dtype)  # [(T-1)*3*B, n_p+1]
+
+        # Evaluate gate and fetch velocity/displacement weights.
+        logits     : torch.Tensor = self.w(gate_inputs)                                 # [(T-1)*3*B, n_experts_D+n_experts_V]
+        weights_D : torch.Tensor = torch.softmax(logits[:, :self.n_experts_D], dim=1)   # [(T-1)*3*B, n_experts_D]
+        weights_V : torch.Tensor = torch.softmax(logits[:, self.n_experts_D:], dim=1)   # [(T-1)*3*B, n_experts_V]
+
+        # Compute effective coefficients.
+        K_flat, C_flat, b_flat = self._effective_coefficients(
+            weights_D, weights_V, t_grid.device, state_dtype);
+
+        # Reshape and return.
+        K : torch.Tensor = K_flat.reshape(n_steps, 3, batch_size, self.n_z, self.n_z);  # [T-1, 3, B, n_z, n_z]
+        C : torch.Tensor = C_flat.reshape(n_steps, 3, batch_size, self.n_z, self.n_z);  # [T-1, 3, B, n_z, n_z]
+        b : torch.Tensor = b_flat.reshape(n_steps, 3, batch_size, self.n_z);            # [T-1, 3, B, n_z]
+        return K, C, b;
 
 
     # ---------------------------------------------------------------------------------------------
@@ -808,14 +1041,12 @@ class SOME(LatentDynamics):
     def _weights(
             self,
             t_Grid  : numpy.ndarray | torch.Tensor,
-            Z       : numpy.ndarray | torch.Tensor,
-            dZ_dt    : numpy.ndarray | torch.Tensor,
             params  : numpy.ndarray | torch.Tensor,
             *,
-            t0      : float, 
-            t_span  : float) -> tuple[torch.Tensor, torch.Tensor]:
+            t0      : float | torch.Tensor,
+            t_span  : float | torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         r"""
-        Evaluate gate weights on one time/state trajectory and one parameter value.
+        Evaluate gate weights from times and one parameter value, independently of latent states.
 
         The returned tensors have shape (n_t, n_experts_D) and (n_t, n_experts_V), respectively.
         Both live on the same device/dtype as the gate network. Callers can cast it to the 
@@ -831,24 +1062,14 @@ class SOME(LatentDynamics):
             floating dtype. Torch inputs may live on any device. The values are cast to the gate
             network's dtype/device before forming gate inputs. 
 
-        Z : numpy.ndarray or torch.Tensor, shape = (n_t, n_z) or (n_z)
-            Latent states corresponding to `t_Grid`. One-dimensional inputs are accepted only for
-            one time sample. These values are concatenated to the gate input only when
-            `self.use_z_in_gate` is enabled.
-
-        dZ_dt : numpy.ndarray or torch.Tensor, shape = (n_t, n_z) or (n_z)
-            Time derivatives of the latent states corresponding to `t_Grid`. One-dimensional 
-            inputs are accepted only for one time sample. These values are concatenated to the 
-            gate input only when `self.use_z_in_gate` is enabled.
-        
         params : numpy.ndarray | torch.Tensor, shape = (n_p)
             Parameter vector for the same trajectory. The values are cast to the gate network's
             dtype/device and broadcast to shape (n_t, n_p).
 
-        t0 : float 
+        t0 : float or torch.Tensor
             The starting time for this parameter value; used to scale time inputs to gate network.
         
-        t_span : float
+        t_span : float or torch.Tensor
             The difference between the minimum and maximum time for this parameter value; used to 
             scale time inputs to gate network.
 
@@ -887,21 +1108,6 @@ class SOME(LatentDynamics):
             tau_tensor = tau_Grid.to(device = gate_device, dtype = gate_dtype);
         assert len(tau_tensor.shape) == 1;
 
-        # Check that the latent states correspond to the same number of time samples.
-        if len(Z.shape) == 1:
-            assert Z.shape[0] == self.n_z;
-            assert tau_tensor.shape[0] == 1;
-        else:
-            assert len(Z.shape) == 2 and Z.shape[1] == self.n_z;
-            assert Z.shape[0] == tau_tensor.shape[0];
-        
-        if len(dZ_dt.shape) == 1:
-            assert dZ_dt.shape[0] == self.n_z;
-            assert tau_tensor.shape[0] == 1;
-        else:
-            assert len(dZ_dt.shape) == 2 and dZ_dt.shape[1] == self.n_z;
-            assert dZ_dt.shape[0] == tau_tensor.shape[0];
-
         # Broadcast n_t copies of the parameter tensor to build inputs for the gate network.
         if isinstance(params, numpy.ndarray):
             param_tensor : torch.Tensor = torch.tensor(params, dtype = gate_dtype, device = gate_device);
@@ -909,22 +1115,8 @@ class SOME(LatentDynamics):
             param_tensor = params.to(device = gate_device, dtype = gate_dtype);
         param_tensor = param_tensor.reshape(1, self.n_p).expand(tau_tensor.shape[0], self.n_p);
 
-        # Build the gate network inputs
+        # The time/parameter-only gate can be evaluated before the RK4 state loop.
         w_inputs : torch.Tensor = torch.cat([tau_tensor.reshape(-1, 1), param_tensor], dim = 1);
-        if self.use_z_in_gate:
-            if isinstance(Z, numpy.ndarray):
-                z_tensor : torch.Tensor = torch.tensor(Z, dtype = gate_dtype, device = gate_device);
-            else:
-                z_tensor = Z.to(device = gate_device, dtype = gate_dtype);
-            if isinstance(dZ_dt, numpy.ndarray):
-                dzdt_tensor : torch.Tensor = torch.tensor(dZ_dt, dtype = gate_dtype, device = gate_device);
-            else:
-                dzdt_tensor = dZ_dt.to(device = gate_device, dtype = gate_dtype);
-            
-            z_tensor    = z_tensor.reshape(tau_tensor.shape[0], self.n_z);
-            dzdt_tensor = dzdt_tensor.reshape(tau_tensor.shape[0], self.n_z);
-
-            w_inputs = torch.cat([w_inputs, z_tensor, dzdt_tensor], dim = 1);
 
         # -----------------------------------------------------------------------------------------
         # Evaluate weights
@@ -1154,10 +1346,10 @@ class SOME(LatentDynamics):
         r"""
         Build a cached torch RHS closure for time/parameter-only gates.
 
-        When `self.use_z_in_gate` is False, the gate weights depend only on the RK stage time and
-        the parameter value. In that case, all gate weights and effective affine coefficients used
-        by RK4 can be evaluated once before time stepping. The returned closure still has the
-        generic solver signature `f(t, z, z')`, but each call only performs the affine map 
+        The gate weights depend only on the RK stage time and parameter value, so all gate weights
+        and effective affine coefficients used by RK4 are evaluated before time stepping. The
+        returned closure still has the generic solver signature `f(t, z, z')`, but each call only
+        performs the affine map
         associated with that stage time:
 
             f(t, z, z') = K_bar(t) z + C_bar(t) dz_dt + b_bar(t).
@@ -1199,7 +1391,6 @@ class SOME(LatentDynamics):
             as `z`.
         """
 
-        assert self.use_z_in_gate == False;
         assert isinstance(t_Grid, numpy.ndarray);
         assert len(t_Grid.shape) == 1;
         assert isinstance(params, numpy.ndarray) and params.shape == (self.n_p,);
@@ -1226,22 +1417,10 @@ class SOME(LatentDynamics):
 
         stage_t_Grid : numpy.ndarray = numpy.asarray(stage_times, dtype = t_Grid.dtype);
 
-        # `_weights` ignores Z and dZ_dt when `use_z_in_gate` is False, but it still validates
-        # compatible shapes. Use empty tensors on the gate device to avoid needless host/device
-        # copies.
-        w_param : torch.Tensor = next(self.w.parameters());
-        dummy_Z : torch.Tensor = torch.empty(
-            (stage_t_Grid.shape[0], self.n_z),
-            dtype  = w_param.dtype,
-            device = w_param.device);
-        dummy_dZ_dt : torch.Tensor = torch.empty_like(dummy_Z);
-
         # Evaluate all gate weights and collapse all effective affine systems in one batched call.
         # Do not use no_grad: training may differentiate through simulated trajectories.
         weights_D, weights_V    = self._weights(
             stage_t_Grid,
-            dummy_Z,
-            dummy_dZ_dt,
             params,
             t0      = t0,
             t_span  = t_span);
@@ -1327,11 +1506,11 @@ class SOME(LatentDynamics):
         assert len(Z.shape)         == 2    and Z.shape[1]      == self.n_z;
         assert len(dZ_dt.shape)     == 2    and dZ_dt.shape[1]  == self.n_z;
         assert len(t_Grid.shape)    == 1;
-        assert t_Grid.shape[0]      == dZ_dt.shape[0];
+        assert t_Grid.shape[0]      == Z.shape[0] == dZ_dt.shape[0];
 
         if isinstance(Z, numpy.ndarray):
             with torch.no_grad():
-                weights_D, weights_V    = self._weights(t_Grid = t_Grid, Z = Z, dZ_dt = dZ_dt, params = params, t0 = t0, t_span = t_span);
+                weights_D, weights_V    = self._weights(t_Grid = t_Grid, params = params, t0 = t0, t_span = t_span);
                 if Z.dtype == numpy.dtype(numpy.float64):
                     dtype = torch.float64;
                 else:
@@ -1352,7 +1531,7 @@ class SOME(LatentDynamics):
 
         else: 
             assert isinstance(Z, torch.Tensor);
-            weights_D, weights_V    = self._weights(t_Grid = t_Grid, Z = Z, dZ_dt = dZ_dt, params = params, t0 = t0, t_span = t_span);
+            weights_D, weights_V    = self._weights(t_Grid = t_Grid, params = params, t0 = t0, t_span = t_span);
             K_bar, C_bar, b_bar     = self._effective_coefficients(weights_D, weights_V, Z.device, Z.dtype);
 
             # For each time t, compute K_bar[t] @ Z[t] + C_bar[t] @ dZ_dt[t] + b. 

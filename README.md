@@ -20,7 +20,7 @@ Each piece has a base class that defines the interface used by the rest of the c
 - **EncoderDecoder Architectures**: Standard autoencoder, paired autoencoder for higher-order systems
 - **Rich Activation Functions**: Support for 20+ activation functions including sine, ReLU, tanh, GELU, and more
 - **Visualization Tools**: Automated plotting of latent trajectories, error heatmaps, and solution animations
-- **Training stability & diagnostics**: Gradient clipping (typically configured under `trainer.<TrainerType>.gradient_clip`) to prevent exploding gradients, and scalar metric logging to `results/*_metrics.jsonl` for post-hoc analysis
+- **Training stability & diagnostics**: Gradient clipping (typically configured under `trainer.<TrainerType>.gradient_clip`) to prevent exploding gradients, and scalar metric logging to `Outputs/<run_ID>/*_metrics.jsonl` for post-hoc analysis
 
 ## Getting Started
 
@@ -242,10 +242,19 @@ Latent-dynamics losses are also owned by the `LatentDynamics` object. Configure 
 chooses the residual metric internally, so there is no `loss_types.LD` setting and
 `compute_losses(...)` does not accept a `loss_type` argument.
 
-`compute_losses(Latent_States, t_Grid, params)` returns an `LD_Loss_Container`. Its `losses`
+`compute_losses(Latent_States, t_Grid, step_in_round, params)` returns an `LD_Loss_Container`. Its `losses`
 dictionary has keys that exactly match `latent_dynamics.loss_weights`, and every loss value is a
 scalar tensor total. Parameter-specific diagnostics belong in `LD_Loss_Container.metrics`, also as
 detached scalar tensors.
+
+`step_in_round` is the number of optimizer updates completed in the current training round.
+It starts at zero in each round; logged epochs and checkpoint iteration numbers remain global.
+For CABLE and SOME, including weak variants, masking first runs after `first_mask_step` updates,
+then every `mask_update_freq` updates, before the next optimizer update. The schedule resets
+each round, but existing coefficient masks remain in effect. For example, `first_mask_step=5000`
+first prunes at reported round epoch 5001. Direct callers must use `step_in_round=...` instead
+of the old `step=...` keyword.
+Rounds with at most `first_mask_step` optimizer updates do not update coefficient masks.
 
 Current loss keys:
 
@@ -880,7 +889,7 @@ New applications can be implemented by deriving from the appropriate base classe
      coefficients for one or more training parameters, then store them with
      `set_train_coefs(..., device)`. This method should
      return `None`.
-   - `compute_losses(self, Latent_States, t_Grid, params)`: Look up native coefficients
+   - `compute_losses(self, Latent_States, t_Grid, step_in_round, params)`: Look up native coefficients
      from `self.train_coefs` using `params`, then return an `LD_Loss_Container`. Its `losses`
      dictionary keys must match `self.loss_weights`, and values must be scalar tensor totals.
      Per-parameter diagnostics should be stored as scalar tensors in `metrics`. It should not
@@ -999,13 +1008,25 @@ PYTHONPATH=src uv run --extra dev python -m pytest -q Test
 
 ## Output and Results
 
-Training produces several outputs:
+Each training run writes its outputs to `Outputs/<run_ID>/` under the project root, independent
+of the current working directory. The run ID keeps the existing naming scheme:
+`<physics_type>_<MM_DD_HH_MM_SS>_<pid>`. Analysis uses the saved run ID and writes to the same
+run directory. Existing files in the old `results/`, `Figures/`, and `checkpoint/` directories
+are not moved.
 
 ### Saved Files
-- **Checkpoint**: `checkpoint/checkpoint.pt` – EncoderDecoder weights plus exported `LatentDynamics` state, including `train_coefs`
-- **Results**: `results/<physics_type>_metrics.jsonl` – One JSON object per epoch containing scalar metrics and total losses
-- **Figures**: `Figures/*.png` – Latent trajectory plots, error heatmaps
-- **Animations**: `Figures/*.mp4` – Solution animations (if generated)
+- **Experiment artifact**: `Outputs/<run_ID>/<physics_type>.npy` – Serialized experiment state for restart and analysis
+- **Config**: `Outputs/<run_ID>/<example>.yml` – Copy of the launch configuration
+- **Checkpoint**: `Outputs/<run_ID>/checkpoint/checkpoint.pt` – EncoderDecoder weights plus exported `LatentDynamics` state, including `train_coefs`
+- **Metrics**: `Outputs/<run_ID>/<physics_type>_metrics.jsonl` – One JSON object per epoch containing scalar metrics and total losses
+- **Figures**: `Outputs/<run_ID>/Figures/*.png` – Latent trajectory plots, error heatmaps
+- **Animations**: `Outputs/<run_ID>/Figures/*.mp4` – Solution animations (if generated)
+- **Logs**: `Outputs/<run_ID>/*_stdout.txt` and `*_stderr.txt` – Python logs archived by the batch scripts
+- **TensorBoard**: `Outputs/<run_ID>/tb_runs/` – Event files generated from the metrics
+
+For analysis, pass an absolute artifact path, a path relative to the current directory, or
+`<run_ID>/<physics_type>.npy` relative to `Outputs/`. For a restart, set `workflow.restart_file`
+to `Outputs/<run_ID>/<physics_type>.npy`. A restarted training run creates a new run directory.
 
 ### Gradient clipping
 
@@ -1015,7 +1036,7 @@ To prevent exploding gradients during training, Trainer subclasses apply global 
 
 During training, the trainer appends one JSON object per epoch to a JSON Lines file (see `src/HLaSDI/Trainer/Trainer.py`):
 
-- Path: `results/<physics_type>_metrics.jsonl` (where `<physics_type>` is `config['physics']['type']`)
+- Path: `Outputs/<run_ID>/<physics_type>_metrics.jsonl` (where `<physics_type>` is `config['physics']['type']`)
 - Type: UTF-8 JSON Lines (`.jsonl`), one row per epoch
 
 Each row has the structure:
@@ -1045,7 +1066,7 @@ Reading the file:
 import json
 
 rows = []
-with open("results/Burgers_metrics.jsonl", "r", encoding="utf-8") as f:
+with open("Outputs/<run_ID>/Burgers_metrics.jsonl", "r", encoding="utf-8") as f:
     for line in f:
         rows.append(json.loads(line))
 
@@ -1067,9 +1088,9 @@ JSONL metrics during the run, and TensorBoard event files can be generated after
 ```bash
 uv sync --extra viz
 
-uv run python scripts/jsonl_to_tensorboard.py results/Thermal_metrics.jsonl --logdir tb_runs/Thermal
+uv run python scripts/jsonl_to_tensorboard.py "Outputs/<run_ID>/Thermal_metrics.jsonl"
 
-uv run tensorboard --logdir tb_runs --host 0.0.0.0 --port 6006
+uv run tensorboard --logdir Outputs --host 0.0.0.0 --port 6006
 ```
 
 If TensorBoard fails with `ModuleNotFoundError: No module named 'pkg_resources'`, your

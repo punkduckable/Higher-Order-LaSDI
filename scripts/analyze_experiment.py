@@ -71,7 +71,7 @@ def analyze_experiment(artifact_path : str, make_train_rel_error_heatmap: bool =
 
     artifact_path : str
         Path to the saved experiment artifact. If this is a relative path that does not exist from
-        the current working directory, we also look for it under ``<project>/results``.
+        the current working directory, we also look for it under ``<project>/Outputs``.
     make_train_rel_error_heatmap:
         If true, we generate a heatmap of the relative error between FOM solutions in the training 
         set.
@@ -86,7 +86,7 @@ def analyze_experiment(artifact_path : str, make_train_rel_error_heatmap: bool =
 
     artifact_file : Path = Path(artifact_path).expanduser();
     if((artifact_file.is_absolute() == False) and (artifact_file.is_file() == False)):
-        artifact_file = PROJECT_DIR / "results" / artifact_file;
+        artifact_file = PROJECT_DIR / "Outputs" / artifact_file;
     artifact_file = artifact_file.resolve();
     if(artifact_file.is_file() == False):
         raise FileNotFoundError("Artifact file does not exist: %s" % artifact_file);

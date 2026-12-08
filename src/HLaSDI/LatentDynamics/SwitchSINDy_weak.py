@@ -196,7 +196,7 @@ class SwitchSINDy_weak(WeakLatentDynamics, SwitchSINDy):
         self,
         Latent_States   : list[list[torch.Tensor]],
         t_Grid          : list[torch.Tensor],
-        step            : int,
+        step_in_round   : int,
         params          : numpy.ndarray | None = None
     ) -> LD_Loss_Container:
         r"""
@@ -217,6 +217,10 @@ class SwitchSINDy_weak(WeakLatentDynamics, SwitchSINDy):
         t_Grid : list[torch.Tensor], len = n_param
             Time grids corresponding to the latent trajectories.
 
+        step_in_round : int
+            Number of optimizer updates completed in the current training round. Accepted for 
+            the common latent-dynamics interface; this model does not use it.
+        
         params : numpy.ndarray, shape = (n_param, n_p)
             Parameter rows used to compute switch times and fetch coefficient dictionaries.
 

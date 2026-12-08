@@ -11,12 +11,7 @@ trainer:
   device:                   'cuda:0'
   noise_ratio:              0.0
 
-  profiler: 
-    enabled:                False 
-    wait_epochs:            10
-    warmup_epochs:          1
-    active_epochs:          1
-    num_repeats:            1
+  profiler_epoch:            null
 
   Second_Order_Rollout:
     lr:                     0.001
@@ -101,7 +96,6 @@ latent_dynamics:
     hidden_widths:          [64, 64]
     activations:            ['tanh', 'tanh']
     use_biases:             true 
-    use_z_in_gate:          false
     coef_norm:              'l2'
     eps_engaged:            0.001
     use_mask:               true

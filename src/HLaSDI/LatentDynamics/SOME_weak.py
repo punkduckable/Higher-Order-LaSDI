@@ -108,7 +108,7 @@ class SOME_weak(WeakLatentDynamics, SOME):
         self,
         Latent_States   : list[list[torch.Tensor]],
         t_Grid          : list[torch.Tensor],
-        step            : int,
+        step_in_round   : int,
         params          : numpy.ndarray | None = None,
     ) -> LD_Loss_Container:
         r"""
@@ -144,9 +144,11 @@ class SOME_weak(WeakLatentDynamics, SOME):
             Time grids corresponding to the latent trajectories. These are used by the SOME gate;
             the weak residual itself uses test functions previously stored for each parameter row.
 
-        step : int
-            Optimizer step number, used for periodic coefficient-mask updates when masking is
-            enabled.
+        step_in_round : int
+            Number of optimizer updates completed in the current training round. With masking 
+            enabled, prune at first_mask_step, then every mask_update_freq updates, before the 
+            next optimizer update. The schedule restarts each round; existing coefficient masks 
+            are retained.
 
         params : numpy.ndarray, shape = (n_param, n_p)
             Parameter rows used as gate-network inputs and as keys for weak test-function lookup.
@@ -204,7 +206,7 @@ class SOME_weak(WeakLatentDynamics, SOME):
         if self.use_mask:
             assert self.first_mask_step is not None;
             assert self.mask_update_freq is not None;
-            if step >= self.first_mask_step and (step - self.first_mask_step) % self.mask_update_freq == 0:
+            if step_in_round >= self.first_mask_step and (step_in_round - self.first_mask_step) % self.mask_update_freq == 0:
                 self._update_mask();
             metrics["n_active/K"] = self.K_mask.sum().to(device = self.unmasked_K.device, dtype = self.unmasked_K.dtype).detach();
             metrics["n_active/C"] = self.C_mask.sum().to(device = self.unmasked_K.device, dtype = self.unmasked_K.dtype).detach();

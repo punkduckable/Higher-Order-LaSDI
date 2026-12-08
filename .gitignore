@@ -15,6 +15,7 @@ checkpoint/*
 results/*
 output.txt
 Figures/*
+Outputs/*
 .venv/*
 .*
 .uv-cache/*
