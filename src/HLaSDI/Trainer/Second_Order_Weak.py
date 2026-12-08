@@ -216,9 +216,9 @@ class Second_Order_Weak(Second_Order_Rollout):
         # IMPORTANT: Calculate rollout proportions using epochs within CURRENT round (not accumulated restart_iter).
         # This ensures rollout starts small after each greedy sampling and gradually increases.
         n_train                 : int               = self.param_space.n_train();
-        epochs_in_round         : int               = 0;  # Will be updated each iteration
-        p_rollout               : float             = min(self.max_p_rollout,    self.p_rollout_init    + self.dp_per_update   *(epochs_in_round//self.rollout_update_freq));
-        p_IC_rollout            : float             = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(epochs_in_round//self.IC_rollout_update_freq));
+        step_in_round           : int               = 0;  # Zero-based count, reset for each training round.
+        p_rollout               : float             = min(self.max_p_rollout,    self.p_rollout_init    + self.dp_per_update   *(step_in_round//self.rollout_update_freq));
+        p_IC_rollout            : float             = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(step_in_round//self.IC_rollout_update_freq));
         best_loss               : float             = numpy.inf;                    # Lowest final-curriculum loss in this round.
         checkpoint_saved        : bool              = False;                        # Ensure the eligible window produces a checkpoint.
 
@@ -255,15 +255,15 @@ class Second_Order_Weak(Second_Order_Rollout):
 
             # -------------------------------------------------------------------------------------
             # Warmup the learning rate for the first few epochs after greedy sampling.
-            # NOTE: epochs_in_round will be recalculated later for rollout updates.
+            # Count completed updates before applying the round-local schedules.
 
-            epochs_in_round     : int = iter - start_iter;  # Progress within current training round
-            if self.warmup_epochs > 0 and epochs_in_round < self.warmup_epochs:
+            step_in_round     : int = iter - start_iter;  # Completed optimizer updates in this round.
+            if self.warmup_epochs > 0 and step_in_round < self.warmup_epochs:
                 # Reduce LR for warmup period
-                warmup_scale = 0.1 + 0.9 * (float(epochs_in_round) / float(self.warmup_epochs));
+                warmup_scale = 0.1 + 0.9 * (float(step_in_round) / float(self.warmup_epochs));
                 for param_group in self.optimizer.param_groups:
                     param_group['lr'] = self.lr * warmup_scale;
-                LOGGER.info("Warmup: LR scaled to %.6f (epoch %d/%d in round)" % (self.lr * warmup_scale, epochs_in_round, end_iter - start_iter));
+                LOGGER.info("Warmup: LR scaled to %.6f (epoch %d/%d in round)" % (self.lr * warmup_scale, step_in_round, end_iter - start_iter));
             else:
                 # Restore full LR
                 for param_group in self.optimizer.param_groups:
@@ -272,21 +272,21 @@ class Second_Order_Weak(Second_Order_Rollout):
 
             # -------------------------------------------------------------------------------------
             # Check if we need to update p_rollout (curriculum over horizon length).
-            # NOTE: Use epochs_in_round (not iter) to reset rollout progression each training round.
+            # NOTE: Use step_in_round (not iter) to reset rollout progression each training round.
 
-            if(self.loss_weights['rollout'] > 0 and epochs_in_round > 0 and ((epochs_in_round % self.rollout_update_freq) == 0)):
-                p_rollout = min(self.max_p_rollout, self.p_rollout_init + self.dp_per_update*(epochs_in_round//self.rollout_update_freq));
-                LOGGER.info("p_rollout is now %f (epoch %d/%d in current round)" % (p_rollout, epochs_in_round, end_iter - start_iter));
+            if(self.loss_weights['rollout'] > 0 and step_in_round > 0 and ((step_in_round % self.rollout_update_freq) == 0)):
+                p_rollout = min(self.max_p_rollout, self.p_rollout_init + self.dp_per_update*(step_in_round//self.rollout_update_freq));
+                LOGGER.info("p_rollout is now %f (epoch %d/%d in current round)" % (p_rollout, step_in_round, end_iter - start_iter));
 
 
             # -------------------------------------------------------------------------------------
             # Check if we need to update IC rollout parameters
-            # NOTE: Use epochs_in_round (not iter) to reset IC rollout progression each training round
+            # NOTE: Use step_in_round (not iter) to reset IC rollout progression each training round
 
-            if(self.loss_weights['IC_rollout'] > 0 and epochs_in_round > 0 and ((epochs_in_round % self.IC_rollout_update_freq) == 0)):
+            if(self.loss_weights['IC_rollout'] > 0 and step_in_round > 0 and ((step_in_round % self.IC_rollout_update_freq) == 0)):
                 # Recalculate the proportion; the loss helper selects its own time prefixes.
-                p_IC_rollout = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(epochs_in_round//self.IC_rollout_update_freq));
-                LOGGER.info("p_IC_rollout is now %f (epoch %d/%d in current round)" % (p_IC_rollout, epochs_in_round, end_iter - start_iter));
+                p_IC_rollout = min(self.max_p_IC_rollout, self.p_IC_rollout_init + self.IC_dp_per_update*(step_in_round//self.IC_rollout_update_freq));
+                LOGGER.info("p_IC_rollout is now %f (epoch %d/%d in current round)" % (p_IC_rollout, step_in_round, end_iter - start_iter));
 
 
             # -------------------------------------------------------------------------------------
@@ -502,7 +502,7 @@ class Second_Order_Weak(Second_Order_Rollout):
                 LD_losses : LD_Loss_Container = self.latent_dynamics.compute_losses(
                                                             Latent_States    = Latent_States,
                                                             t_Grid           = t_Train_device,
-                                                            step             = iter,
+                                                            step_in_round    = step_in_round,
                                                             params           = self.param_space.train_space);
 
             # Cache metrics
@@ -609,7 +609,7 @@ class Second_Order_Weak(Second_Order_Rollout):
             # Compare checkpoints only after every enabled rollout curriculum has reached its
             # configured maximum. Losses before this point belong to an easier objective and are
             # intentionally excluded from the round's best-loss comparison.
-            if checkpoint_schedule.allows_checkpoint(epochs_in_round):
+            if checkpoint_schedule.allows_checkpoint(step_in_round):
                 # Read the current loss before the optimizer changes the model state.
                 loss_value : float = float(loss.detach().item());
                 if loss_value < best_loss:
@@ -624,7 +624,7 @@ class Second_Order_Weak(Second_Order_Rollout):
                 LOGGER.debug(
                     "Skipping checkpoint before the final curriculum stage (round epoch %d/%d; "
                     "checkpointing starts at round epoch %d)"
-                    % (epochs_in_round + 1, checkpoint_schedule.round_epochs, checkpoint_schedule.first_eligible_offset + 1)
+                    % (step_in_round + 1, checkpoint_schedule.round_epochs, checkpoint_schedule.first_eligible_offset + 1)
                 );
 
 

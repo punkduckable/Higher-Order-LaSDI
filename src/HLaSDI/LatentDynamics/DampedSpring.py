@@ -215,7 +215,7 @@ class DampedSpring(InterpolatableLatentDynamics):
         self, 
         Latent_States : list[list[torch.Tensor]],
         t_Grid        : list[torch.Tensor],
-        step          : int,
+        step_in_round : int,
         params        : numpy.ndarray | None = None,
     ) -> LD_Loss_Container:
         r"""
@@ -243,6 +243,10 @@ class DampedSpring(InterpolatableLatentDynamics):
             The i'th element is a 1D tensor of shape (n_t(i)) holding the time grid for the i'th
             parameter combination.
 
+        step_in_round : int
+            Number of optimizer updates completed in the current training round. Accepted for 
+            the common latent-dynamics interface; this model does not use it.
+        
         params : numpy.ndarray, shape = (n_param, n_p)
             The i'th row holds the parameter values used to look up the corresponding native
             coefficient dictionary.

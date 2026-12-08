@@ -88,8 +88,8 @@ class _Dynamics(torch.nn.Module):
 
     def compute_losses(
             self, Latent_States: list[list[torch.Tensor]], t_Grid: list[torch.Tensor],
-            step: int, params: numpy.ndarray) -> LD_Loss_Container:
-        """Keep a differentiable objective when IC rollout is inactive."""
+            step_in_round: int, params: numpy.ndarray) -> LD_Loss_Container:
+        """Accept the round-local count and keep a differentiable objective."""
         return LD_Loss_Container(
             losses={"LD": self.scale.square()}, weights={"LD": 0.01}, params=params)
 

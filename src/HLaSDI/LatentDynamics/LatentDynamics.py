@@ -153,9 +153,9 @@ class LatentDynamics:
     - `parameters()`: return the actual parameters (if training is enabled) stored in 
     `train_coefs` so the `Trainer` can optimize them jointly with the encoder/decoder.
     
-    - `compute_losses(Latent_States, t_Grid, step, params=None)`: compute latent-dynamics losses for
+    - `compute_losses(Latent_States, t_Grid, step_in_round, params=None)`: compute latent-dynamics losses for
       the current coefficients and return an `LD_Loss_Container` whose loss keys match
-      `self.loss_weights`. Values must be be scalar tensors for global losses. 
+      `self.loss_weights`. Values must be scalar tensor totals.
     
     - `simulate(IC, t_Grid, params, time_domain, sample=False)`: integrate the latent ODE from one
       latent initial condition per parameter value and return latent trajectories in the expected
@@ -442,7 +442,7 @@ class LatentDynamics:
         self, 
         Latent_States   : list[list[torch.Tensor]], 
         t_Grid          : list[torch.Tensor], 
-        step            : int,
+        step_in_round   : int,
         params          : numpy.ndarray | None  = None
     ) -> LD_Loss_Container:
         """
@@ -450,13 +450,11 @@ class LatentDynamics:
         object should implement a parameterized model for the dynamics in the latent space. A 
         Latent_Dynamics object should pair each combination of parameter values with a set of 
         coefficients in the latent space. Using those parameters, we compute the losses for this 
-        latent dynamics model. The losses are packaged into a dictionary and returned. 
+        latent dynamics model. Return the losses in an LD_Loss_Container.
 
-        Note that the keys in this dictionary will match those in `self.loss_weights`. In general, 
-        each value can be a single element torch.Tensor or a list (of length n_param) of single 
-        element tensors. The former is reserved for when a loss is parameter-independent, and the 
-        latter is for when a loss is a function of the parameter; trainers should sum the latter
-        before incorporating them.
+        The loss keys must match `self.loss_weights`. Each loss must be a scalar tensor
+        total, not a list of per-parameter tensors. Store parameter-specific diagnostics
+        as detached scalar tensors in the container metrics.
 
 
         -------------------------------------------------------------------------------------------
@@ -474,8 +472,10 @@ class LatentDynamics:
             time value corresponding to the j'th frame when we use the i'th combination of 
             parameter values.
 
-        step : int
-            Optimizer step number. 
+        step_in_round : int
+            Number of optimizer updates completed in the current training round. Models can use 
+            this count to modify how the latent dynamics work throughout a training round, such as 
+            schedule a coefficient-mask.
 
         params : numpy.ndarray, shape = (n_param, n_p), optional
             The i'th row holds the i'th combination of parameter values. This can be used by latent 

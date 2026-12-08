@@ -242,10 +242,19 @@ Latent-dynamics losses are also owned by the `LatentDynamics` object. Configure 
 chooses the residual metric internally, so there is no `loss_types.LD` setting and
 `compute_losses(...)` does not accept a `loss_type` argument.
 
-`compute_losses(Latent_States, t_Grid, params)` returns an `LD_Loss_Container`. Its `losses`
+`compute_losses(Latent_States, t_Grid, step_in_round, params)` returns an `LD_Loss_Container`. Its `losses`
 dictionary has keys that exactly match `latent_dynamics.loss_weights`, and every loss value is a
 scalar tensor total. Parameter-specific diagnostics belong in `LD_Loss_Container.metrics`, also as
 detached scalar tensors.
+
+`step_in_round` is the number of optimizer updates completed in the current training round.
+It starts at zero in each round; logged epochs and checkpoint iteration numbers remain global.
+For CABLE and SOME, including weak variants, masking first runs after `first_mask_step` updates,
+then every `mask_update_freq` updates, before the next optimizer update. The schedule resets
+each round, but existing coefficient masks remain in effect. For example, `first_mask_step=5000`
+first prunes at reported round epoch 5001. Direct callers must use `step_in_round=...` instead
+of the old `step=...` keyword.
+Rounds with at most `first_mask_step` optimizer updates do not update coefficient masks.
 
 Current loss keys:
 
@@ -880,7 +889,7 @@ New applications can be implemented by deriving from the appropriate base classe
      coefficients for one or more training parameters, then store them with
      `set_train_coefs(..., device)`. This method should
      return `None`.
-   - `compute_losses(self, Latent_States, t_Grid, params)`: Look up native coefficients
+   - `compute_losses(self, Latent_States, t_Grid, step_in_round, params)`: Look up native coefficients
      from `self.train_coefs` using `params`, then return an `LD_Loss_Container`. Its `losses`
      dictionary keys must match `self.loss_weights`, and values must be scalar tensor totals.
      Per-parameter diagnostics should be stored as scalar tensors in `metrics`. It should not

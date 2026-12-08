@@ -569,10 +569,10 @@ class CABLELatentDynamicsSettings(ConfigBase):
     # If masking is enabled, below what threshold should we mask out a value?
     mask_threshold : PositiveFloat | None = None
 
-    # If masking is enabled, when should we start computing the mask?
+    # Number of completed optimizer updates in each round before the first mask update.
     first_mask_step : PositiveInt | None = None
 
-    # If masking is enabled, how frequently should we apply it after enabling it?
+    # Number of optimizer updates between mask updates within each round.
     mask_update_freq : PositiveInt | None = None  
 
     @model_validator(mode = "after")
@@ -641,10 +641,10 @@ class SOMELatentDynamicsSettings(ConfigBase):
     # If masking is enabled, below what threshold should we mask out a value?
     mask_threshold : PositiveFloat | None = None
 
-    # If masking is enabled, when should we start computing the mask?
+    # Number of completed optimizer updates in each round before the first mask update.
     first_mask_step : PositiveInt | None = None
 
-    # If masking is enabled, how frequently should we apply it after enabling it?
+    # Number of optimizer updates between mask updates within each round.
     mask_update_freq : PositiveInt | None = None  
 
     @model_validator(mode = "after")

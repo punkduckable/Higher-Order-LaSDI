@@ -49,6 +49,7 @@ class _Dynamics(torch.nn.Module):
         self.coefficient: torch.nn.Parameter = torch.nn.Parameter(torch.tensor(0.5))
         self.offsets: dict[int, float] = offsets
         self.states: dict[int, tuple[float, float]] = {}
+        self.steps_in_round: list[int] = []
 
     def move_parameters_to_device(self, device: torch.device | str) -> None:
         """Move the small dynamics model before optimizer construction."""
@@ -58,14 +59,15 @@ class _Dynamics(torch.nn.Module):
         self,
         Latent_States: list[list[torch.Tensor]],
         t_Grid: list[torch.Tensor],
-        step: int,
+        step_in_round: int,
         params: numpy.ndarray,
     ) -> LD_Loss_Container:
-        """Record the scored state and make the middle epoch the best epoch."""
+        """Record the round-local count and make the middle epoch the best epoch."""
         scale: float = float(Latent_States[0][0][0, 0].detach().item())
         coefficient: float = float(self.coefficient.detach().item())
-        self.states[step] = (scale, coefficient)
-        loss: torch.Tensor = self.coefficient.square() + self.offsets[step]
+        self.states[step_in_round] = (scale, coefficient)
+        self.steps_in_round.append(step_in_round)
+        loss: torch.Tensor = self.coefficient.square() + self.offsets[step_in_round]
         return LD_Loss_Container(
             losses={"coef": loss},
             weights={"coef": 1.0},
@@ -89,7 +91,7 @@ def _trainer(
     trainer: Trainer = trainer_type.__new__(trainer_type)
     trainer.n_IC = 1 if issubclass(trainer_type, First_Order_Rollout) else 2
     trainer.encoder_decoder = _Autoencoder()
-    trainer.latent_dynamics = _Dynamics({5: 2.0, 6: 0.0, 7: 4.0})
+    trainer.latent_dynamics = _Dynamics({0: 2.0, 1: 0.0, 2: 4.0})
     trainer.param_space = SimpleNamespace(
         n_train=lambda: 1, train_space=numpy.array([[0.25]])
     )
@@ -129,8 +131,9 @@ def _trainer(
     [First_Order_Rollout, First_Order_Weak, Second_Order_Rollout, Second_Order_Weak],
 )
 @pytest.mark.parametrize("warmup_epochs", [0, 1])
+@pytest.mark.parametrize("start_iter", [0, 5])
 def test_checkpoint_matches_current_loss_before_optimizer_update(
-    trainer_type: type[Trainer], warmup_epochs: int,
+    trainer_type: type[Trainer], warmup_epochs: int, start_iter: int,
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Save the middle epoch's scored state and log one complete row per epoch."""
@@ -138,30 +141,33 @@ def test_checkpoint_matches_current_loss_before_optimizer_update(
     monkeypatch.setattr(Second_Order_Weak, "_prepare_weak_form_data", _skip_weak_setup)
     trainer: Trainer = _trainer(trainer_type, warmup_epochs, tmp_path)
 
-    trainer.Iterate(start_iter=5, end_iter=8)
+    trainer.Iterate(start_iter=start_iter, end_iter=start_iter + 3)
 
     rows: list[dict] = [json.loads(line) for line in Path(trainer.metrics_path).read_text().splitlines()]
-    assert [row["epoch"] for row in rows] == [6, 7, 8]
+    assert [row["epoch"] for row in rows] == list(range(start_iter + 1, start_iter + 4))
+    assert trainer.latent_dynamics.steps_in_round == [0, 1, 2]
     metrics: dict[int, dict[str, float]] = {
         row["epoch"]: {key: value for record in row["metrics"] for key, value in record.items()}
         for row in rows
     }
     checkpoint: dict = torch.load(trainer.checkpoint_path, weights_only=True)
-    assert checkpoint["iteration number"] == trainer.best_epoch == 6
+    assert checkpoint["iteration number"] == trainer.best_epoch == start_iter + 1
 
     saved_scale: float = checkpoint["EncoderDecoder_state_dict"]["scale"].item()
     saved_coefficient: float = checkpoint["latent_dynamics"]["coefficient"].item()
-    assert (saved_scale, saved_coefficient) == pytest.approx(trainer.latent_dynamics.states[6])
+    assert (saved_scale, saved_coefficient) == pytest.approx(trainer.latent_dynamics.states[1])
     assert saved_scale != pytest.approx(trainer.encoder_decoder.scale.item())
     assert saved_coefficient != pytest.approx(trainer.latent_dynamics.coefficient.item())
 
     data_energy: float = sum(float(field.square().mean().item()) for field in trainer.U_Train[0])
     saved_loss: float = data_energy * (1.0 - saved_scale**2)**2 + saved_coefficient**2
-    assert saved_loss == pytest.approx(metrics[7]["loss/total"], rel=1.0e-6, abs=1.0e-7)
-    assert metrics[7]["loss/total"] < min(metrics[6]["loss/total"], metrics[8]["loss/total"])
+    assert saved_loss == pytest.approx(metrics[start_iter + 2]["loss/total"], rel=1.0e-6, abs=1.0e-7)
+    assert metrics[start_iter + 2]["loss/total"] < min(
+        metrics[start_iter + 1]["loss/total"], metrics[start_iter + 3]["loss/total"]
+    )
 
-    for step, (scale, coefficient) in trainer.latent_dynamics.states.items():
-        row_metrics: dict[str, float] = metrics[step + 1]
+    for step_in_round, (scale, coefficient) in trainer.latent_dynamics.states.items():
+        row_metrics: dict[str, float] = metrics[start_iter + step_in_round + 1]
         encoder_gradient: float = abs(4.0 * data_energy * scale * (scale**2 - 1.0))
         dynamics_gradient: float = abs(2.0 * coefficient)
         raw_norm: float = (encoder_gradient**2 + dynamics_gradient**2)**0.5
@@ -171,3 +177,26 @@ def test_checkpoint_matches_current_loss_before_optimizer_update(
         assert row_metrics["grad_norm/actual"] == pytest.approx(raw_norm, rel=1.0e-6)
         assert row_metrics["time/backwards"] >= 0.0
         assert row_metrics["time/step"] >= row_metrics["time/backwards"]
+
+
+@pytest.mark.parametrize(
+    "trainer_type",
+    [First_Order_Rollout, First_Order_Weak, Second_Order_Rollout, Second_Order_Weak],
+)
+def test_latent_dynamics_step_resets_each_round_without_resetting_global_epochs(
+    trainer_type: type[Trainer], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Restart the LD counter in two rounds while checkpoint and metric epochs stay global."""
+    monkeypatch.setattr(First_Order_Weak, "_prepare_weak_form_data", _skip_weak_setup)
+    monkeypatch.setattr(Second_Order_Weak, "_prepare_weak_form_data", _skip_weak_setup)
+    trainer: Trainer = _trainer(trainer_type, 1, tmp_path)
+
+    trainer.Iterate(start_iter=2, end_iter=5)
+    assert trainer.best_epoch == 3
+    trainer.Iterate(start_iter=5, end_iter=8)
+
+    assert trainer.latent_dynamics.steps_in_round == [0, 1, 2, 0, 1, 2]
+    rows: list[dict] = [json.loads(line) for line in Path(trainer.metrics_path).read_text().splitlines()]
+    assert [row["epoch"] for row in rows] == [3, 4, 5, 6, 7, 8]
+    checkpoint: dict = torch.load(trainer.checkpoint_path, weights_only=True)
+    assert checkpoint["iteration number"] == trainer.best_epoch == 6
