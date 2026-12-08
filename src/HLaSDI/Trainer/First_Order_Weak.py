@@ -98,7 +98,8 @@ class First_Order_Weak(First_Order_Rollout):
 
         Once weak-form latent-dynamics losses are computed from the latent trajectories, the
         first-order rollout/reconstruction/IC-rollout iterations are identical to the strong-form
-        trainer.
+        trainer. The shared loop saves the scored model state before backward and the optimizer
+        update. It clears gradients immediately before backward.
         """
 
         self._prepare_weak_form_data();
