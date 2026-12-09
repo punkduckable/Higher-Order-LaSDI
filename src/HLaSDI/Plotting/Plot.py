@@ -340,10 +340,10 @@ def _append_suffix_to_file_name(file_name : str, suffix : str) -> str:
 
 def _get_param_grid_1d(param_space : ParameterSpace, param_index : int) -> numpy.ndarray:
     """
-    Extract the one-dimensional grid for one parameter from HLaSDI.ParameterSpace.test_meshgrid.
+    Return the resolved one-dimensional testing axis for one parameter.
 
-    ParameterSpace.createHyperMeshGrid uses numpy.meshgrid(..., indexing = 'ij'), so the values for
-    parameter k vary only along axis k. We take index 0 along every other axis.
+    ParameterSpace stores these axes in param_ranges, in the same order as its parameter columns.
+    No full testing meshgrid is needed to extract an axis.
 
 
     -----------------------------------------------------------------------------------------------
@@ -351,7 +351,7 @@ def _get_param_grid_1d(param_space : ParameterSpace, param_index : int) -> numpy
     -----------------------------------------------------------------------------------------------
 
     param_space : ParameterSpace
-        The parameter space whose testing meshgrid contains the requested parameter grid.
+        The parameter space whose resolved axes contain the requested parameter grid.
 
     param_index : int
         The parameter index whose one-dimensional grid should be extracted.
@@ -369,10 +369,7 @@ def _get_param_grid_1d(param_space : ParameterSpace, param_index : int) -> numpy
     assert isinstance(param_index, int),            "type(param_index) = %s" % type(param_index);
     assert 0 <= param_index < param_space.n_p,      "param_index = %d, param_space.n_p = %d" % (param_index, param_space.n_p);
 
-    mesh_k      : numpy.ndarray = param_space.test_meshgrid[param_index];
-    grid_slice  : list          = [0 for _ in range(param_space.n_p)];
-    grid_slice[param_index]     = slice(None);
-    return mesh_k[tuple(grid_slice)];
+    return param_space.param_ranges[param_index];
 
 
 

@@ -424,8 +424,74 @@ checkpoint window remains.
 - Plotting options
 
 ### Parameter Space (`parameter_space`)
-- Parameter definitions (uniform, list, or file-based)
-- Test space configuration (grid, random, or file-based)
+
+The testing set is the Cartesian product of the parameter axes. Each axis uses `uniform`
+(linear or logarithmic spacing), `list` (explicit values), or `file` (metadata values).
+Values must be finite, strictly increasing, and distinct at the parameter matching tolerance
+(`rtol = 1e-12`, `atol = 1e-14`). Input axes are not sorted or deduplicated automatically.
+
+`parameter_space.type` selects how the **initial training set** is drawn from this testing grid.
+Both types require `test_space.type: grid`.
+
+For `type: grid`, `grid.points_per_axis` must contain one count for each parameter name:
+
+```yaml
+parameter_space:
+  type: grid
+  parameters:
+    - name: a
+      test_space_type: uniform
+      min: 0.45
+      max: 0.55
+      sample_size: 11
+      log_scale: false
+    - name: w
+      test_space_type: list
+      list: [0.175, 0.2, 0.225]
+  test_space:
+    type: grid
+  grid:
+    points_per_axis:
+      a: 3
+      w: 2
+```
+
+For an axis with `P` testing values and `N` initial training values, require `2 <= N <= P`
+and `(P - 1) % (N - 1) == 0`. A singleton axis requires `P = N = 1`. Selection uses equal
+index strides through the testing values, not equal physical spacing. Two points on each
+non-singleton axis recover the corner-based training set. The total initial training count
+is the product of the per-axis counts.
+
+For `type: random`, keep the same parameter and testing definitions, remove `grid`, and use:
+
+```yaml
+  random:
+    n_points: 8
+    seed: 1234
+```
+
+The random type selects testing rows uniformly without replacement. Both settings are required;
+`seed` must be nonnegative and `1 <= n_points <= n_test`. A local NumPy generator preserves the
+global random state. Random selection does not guarantee boundary coverage for interpolation.
+
+The Python interface is `HLaSDI.ParameterSpace.ParameterSpace`, an abstract base class, with
+`GridParameterSpace` and `RandomParameterSpace` subclasses. Pass the corresponding validated
+parameter-space schema to a subclass, or use the dispatch in `Initialize_Trainer`.
+`train_space` and `test_space` are float64 NumPy arrays with shape `(number of points, n_p)`;
+columns follow `param_names`, and the last testing parameter changes fastest.
+`appendTrainSpace` accepts one vector with shape `(n_p,)` or `(1, n_p)`, rejects duplicates,
+and preserves the initial training prefix and `n_init_train`. Appended points need not be on
+the testing grid. When greedy candidates are exhausted, the samplers return to training.
+
+Resolved axes are stored in `param_ranges`. Plotting uses these axes directly; `test_grid_sizes`
+and `test_meshgrid` are derived metadata, with meshgrid arrays sharing the testing storage.
+`export()` saves independent copies of the resolved axes and ordered point arrays. To restore,
+pass `restart_state=saved_state` to the selected subclass. Restoration requires the same config
+and does not reread parameter files or select initial training points again.
+
+**Migration:** Existing YAML files must add `type: grid` and explicit `grid.points_per_axis`
+counts. Direct calls to the old concrete `ParameterSpace(...)` must use a subclass. The new
+checkpoint structure does not support old parameter-space exports.
 
 ### EncoderDecoder Architecture (`EncoderDecoder`)
 - EncoderDecoder type: `ae`/`autoencoder` (Autoencoder), `pair`/`autoencoder_pair` (Autoencoder_Pair), or `cnn_3d`/`cnn_3d_ae`/`cnn_3d_autoencoder` (CNN_3D_Autoencoder).

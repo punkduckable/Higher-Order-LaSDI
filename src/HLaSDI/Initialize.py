@@ -7,7 +7,7 @@ import  logging;
 from    HLaSDI.LatentDynamics       import  LatentDynamics, SINDy, SINDy_weak, SwitchSINDy;
 from    HLaSDI.LatentDynamics       import  SwitchSINDy_weak, DampedSpring, DampedSpring_weak, CABLE, CABLE_weak, SOME, SOME_weak;
 
-from    HLaSDI.ParameterSpace       import  ParameterSpace;
+from    HLaSDI.ParameterSpace       import  ParameterSpace, GridParameterSpace, RandomParameterSpace;
 
 from    HLaSDI.Trainer              import  Trainer, First_Order_Rollout, First_Order_Weak;
 from    HLaSDI.Trainer              import  Second_Order_Rollout, Second_Order_Weak;
@@ -76,6 +76,10 @@ trainer_dict = {                'First_Order_Rollout'       : First_Order_Rollou
 sampler_dict = {                'FOM_Rollout'               : FOM_Rollout,
                                 'FOM_Variance'              : FOM_Variance,
                                 'ROM_Discrepancy'           : ROM_Discrepancy};
+
+parameter_space_dict : dict[str, type[ParameterSpace]] = {
+                                'grid'                     : GridParameterSpace,
+                                'random'                   : RandomParameterSpace};
 
 physics_dict = {                'Burgers'                   : Burgers.Burgers,
                                 'BurgersSecondOrder'        : BurgersSecondOrder.Burgers,
@@ -169,9 +173,10 @@ def Initialize_Trainer(
     # to try during testing and training. We load the set of possible parameters and their possible
     # values using the configuration file. If we are using a restart file, then load it's 
     # ParameterSpace object.
-    param_space = ParameterSpace(config);
-    if (bool(restart_dict) == True):        # Empty dictionaries evaluate to False. restart_dict is empty if we are not using a restart file.
-        param_space.load(restart_dict['parameter_space']);
+    # Restore directly from saved arrays. Do not reread metadata files or draw random rows first.
+    parameter_space_state   : dict | None    = restart_dict['parameter_space'] if restart_dict else None;
+    param_space             : ParameterSpace = parameter_space_dict[config.parameter_space.type](
+        config.parameter_space, restart_state = parameter_space_state);
     
     # Get the "physics" object we use to generate the FOM dataset.
     physics : Physics   = Initialize_Physics(config, param_space.param_names);
