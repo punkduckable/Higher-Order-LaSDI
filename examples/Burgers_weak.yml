@@ -78,6 +78,7 @@ sampler:
     n_samples:            20
 
 parameter_space:
+  type:                     grid
   parameters:
     - name:                 a
       min:                  0.45
@@ -90,6 +91,10 @@ parameter_space:
       list:                 [.175, .18, .185, .19, .195, .2, .205, .21, .215, .22, .225]
   test_space:
     type:                   grid
+  grid:
+    points_per_axis:
+      a:                    2
+      w:                    2
 
 EncoderDecoder:
   type:                     pair

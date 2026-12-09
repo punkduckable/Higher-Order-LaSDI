@@ -10,7 +10,7 @@ from    __future__  import  annotations
 
 from    typing      import  Annotated, Any, Literal
 
-from    pydantic    import  BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from    pydantic    import  BaseModel, ConfigDict, Field, FiniteFloat, TypeAdapter, model_validator
 
 
 # -------------------------------------------------------------------------------------------------
@@ -165,10 +165,10 @@ class UniformParameterConfig(BaseParameterConfig):
     test_space_type: Literal["uniform"]
 
     # Minimum of parameter range
-    min: float
+    min: FiniteFloat
 
     # Maximum of parameter range
-    max: float
+    max: FiniteFloat
 
     # Number of values in parameter range.
     sample_size: PositiveInt
@@ -195,7 +195,15 @@ class ListParameterConfig(BaseParameterConfig):
     test_space_type: Literal["list"]
 
     # Specific values to use for this parameter.
-    value_list: list[float] = Field(alias = "list", min_length = 1)
+    value_list: list[FiniteFloat] = Field(alias = "list", min_length = 1)
+
+    @model_validator(mode = "after")
+    def validate_order(self) -> "ListParameterConfig":
+        """Require distinct values in increasing order; do not reorder input values."""
+
+        if any(left >= right for left, right in zip(self.value_list, self.value_list[1:])):
+            raise ValueError(f"parameter {self.name!r} values must be strictly increasing.")
+        return self
 
 
 class FileParameterConfig(BaseParameterConfig):
@@ -219,23 +227,105 @@ class GridTestSpaceConfig(ConfigBase):
     type: Literal["grid"]
 
 
-class ParameterSpaceConfig(ConfigBase):
-    """Top-level parameter-space configuration."""
+class BaseParameterSpaceConfig(ConfigBase):
+    """Shared configuration for a Cartesian testing grid and its training set."""
+
+    type        : str
 
     # List holding the parameters
-    parameters: list[ParameterConfig] = Field(min_length = 1)
+    parameters  : list[ParameterConfig] = Field(min_length = 1)
 
     # How we specify which parameter values are in the testing space.
-    test_space: GridTestSpaceConfig
+    test_space  : GridTestSpaceConfig
 
     @model_validator(mode = "after")
-    def validate_unique_names(self) -> "ParameterSpaceConfig":
+    def validate_unique_names(self) -> "BaseParameterSpaceConfig":
+        """Require a distinct name for each parameter column."""
 
         # Make sure there are no duplicated names (set of names has same length as list of names)
-        names = [param.name for param in self.parameters]
+        names : list[str] = [param.name for param in self.parameters]
         if len(names) != len(set(names)):
             raise ValueError(f"parameter names must be unique; got {names}.")
         return self
+
+
+def _parameter_value_count(param : BaseParameterConfig) -> int | None:
+    """Return the axis size, or None when its values must be read from a file."""
+
+    if isinstance(param, UniformParameterConfig):
+        return param.sample_size
+    if isinstance(param, ListParameterConfig):
+        return len(param.value_list)
+    return None
+
+
+class GridParameterSpaceSettings(ConfigBase):
+    """Number of initial training values selected along each parameter axis."""
+
+    points_per_axis : dict[str, PositiveInt]
+
+
+class RandomParameterSpaceSettings(ConfigBase):
+    """Size and seed of an initial random subset of the testing grid."""
+
+    n_points    : PositiveInt
+    seed        : NonNegativeInt
+
+
+class GridParameterSpaceConfig(BaseParameterSpaceConfig):
+    """Initial training points selected by equal index strides along each axis."""
+
+    type        : Literal["grid"]
+    grid        : GridParameterSpaceSettings
+
+    @model_validator(mode = "after")
+    def validate_training_grid(self) -> "GridParameterSpaceConfig":
+        """Check axis names and counts that do not require file access."""
+
+        names       : set[str]         = {param.name for param in self.parameters}
+        counts      : dict[str, int]    = self.grid.points_per_axis
+        if set(counts) != names:
+            raise ValueError("grid.points_per_axis must name exactly the configured parameters.")
+
+        for param in self.parameters:
+            n_values    : int | None   = _parameter_value_count(param)
+            n_points    : int          = counts[param.name]
+            if n_values is None:
+                continue
+            if n_values == 1 and n_points == 1:
+                continue
+            if not 2 <= n_points <= n_values:
+                raise ValueError(f"parameter {param.name!r} requires 2 <= N <= P, or P = N = 1.")
+            if (n_values - 1) % (n_points - 1) != 0:
+                raise ValueError(f"parameter {param.name!r} requires (P - 1) to be divisible by (N - 1).")
+        return self
+
+
+class RandomParameterSpaceConfig(BaseParameterSpaceConfig):
+    """Initial training points sampled without replacement from the testing grid."""
+
+    type        : Literal["random"]
+    random      : RandomParameterSpaceSettings
+
+    @model_validator(mode = "after")
+    def validate_training_count(self) -> "RandomParameterSpaceConfig":
+        """Check the sample count when all testing-axis sizes are known."""
+
+        n_test : int = 1
+        for param in self.parameters:
+            n_values : int | None = _parameter_value_count(param)
+            if n_values is None:
+                return self
+            n_test *= n_values
+        if self.random.n_points > n_test:
+            raise ValueError("random.n_points must not exceed the number of testing points.")
+        return self
+
+
+ParameterSpaceConfig = Annotated[
+    GridParameterSpaceConfig | RandomParameterSpaceConfig,
+    Field(discriminator = "type"),
+]
 
 
 # -------------------------------------------------------------------------------------------------

@@ -1,9 +1,9 @@
 trainer:
   type:                     "Second_Order_Rollout"
 
-  max_iter:                 3000
-  n_iter:                   1500
-  max_greedy_iter:          3000
+  max_iter:                 50000
+  n_iter:                   10000
+  max_greedy_iter:          50000
 
   # If true, compute a single global mean/std from TRAINING data only, and normalize
   # all training/testing trajectories using these values.
@@ -20,13 +20,13 @@ trainer:
     # p_rollout grows from p_rollout_init by dp_per_update every rollout_update_freq epochs, capped at max_p_rollout.
     p_rollout_init:         0.01
     rollout_update_freq:    10
-    dp_per_update:          0.005
+    dp_per_update:          0.001
     max_p_rollout:          0.5         # Maximum proportion of the time window used for rollout loss.
-    n_rollouts:             4           # Number of rollable start frames to rollout per training parameter per epoch.
+    n_rollouts:             8           # Number of rollable start frames to rollout per training parameter per epoch.
 
     p_IC_rollout_init:      0.01
     IC_rollout_update_freq: 10
-    IC_dp_per_update:       0.01
+    IC_dp_per_update:       0.002
     max_p_IC_rollout:       1.0         # Maximum proportion of the time window used for IC rollout loss.
 
     warmup_epochs:          40          # Number of epochs to warmup the learning rate after greedy sampling; checkpointing is disabled during warmup.
@@ -34,8 +34,8 @@ trainer:
     loss_weights:
       recon:                1.0
       chain_rule:           1.0
-      rollout:              0.25
-      IC_rollout:           0.0
+      rollout:              0.0
+      IC_rollout:           0.5
       consistency:          1.0
 
     loss_types:
@@ -53,6 +53,7 @@ sampler:
   type:                     'ROM_Discrepancy'
 
 parameter_space:
+  type:                     grid
   parameters:
     - name:                 alpha
       min:                  0.09
@@ -68,6 +69,10 @@ parameter_space:
       log_scale:            false
   test_space:
     type:                   grid
+  grid:
+    points_per_axis:
+      alpha:                2
+      w:                    2
 
 EncoderDecoder:
   type:                     pair
@@ -100,9 +105,9 @@ latent_dynamics:
     coef_norm:              'l2'
     eps_engaged:            0.001
     use_mask:               true
-    mask_threshold:         0.0005
-    first_mask_step:        1500
-    mask_update_freq:       250
+    mask_threshold:         0.0001
+    first_mask_step:        5000
+    mask_update_freq:       1000
 
 physics:
   type:                     Telegraphers

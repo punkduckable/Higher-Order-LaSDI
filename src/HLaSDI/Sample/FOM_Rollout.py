@@ -135,7 +135,8 @@ class FOM_Rollout(Sampler):
         -----------------------------------------------------------------------------------------------
 
         A NextStep.RunSample object indicating we are ready to add the solution for the new training 
-        parameter to the trainer's U_Train attribute.
+        parameter to the trainer's U_Train attribute. Return NextStep.Train when every testing
+        point is already in the training set.
         """
 
         # ---------------------------------------------------------------------------------------------
@@ -149,10 +150,6 @@ class FOM_Rollout(Sampler):
         LOGGER.info('\n~~~~~~~ Finding New Point ~~~~~~~');
 
 
-        # Move the encoder_decoder to the cpu (this is where all the GP stuff happens). Remember 
-        # that train_coefs should specify the coefficients from that iteration. 
-        encoder_decoder_device : torch.device= next(trainer.encoder_decoder.parameters()).device;
-        encoder_decoder : EncoderDecoder    = trainer.encoder_decoder.cpu();
         n_test          : int               = trainer.param_space.n_test();
         n_train         : int               = trainer.param_space.n_train();
 
@@ -184,7 +181,14 @@ class FOM_Rollout(Sampler):
         # Concatenate the candidates to form an array of shape (n_candidates, n_param).
         n_candidates : int = len(candidate_parameters);
         LOGGER.info("There are %d candidate testing parameters (%d in the testing space, %d in the training set)" % (n_candidates, n_test, n_train));
-        assert n_candidates >= 1, "n_candidates = %d" % n_candidates;
+        # With no candidates left, keep training the current set until the iteration budget ends.
+        if n_candidates == 0:
+            LOGGER.info("The testing grid is fully trained; continuing without a new sample.");
+            return NextStep.Train;
+
+        # Move the encoder to the CPU only after a candidate is available.
+        encoder_decoder_device : torch.device   = next(trainer.encoder_decoder.parameters()).device;
+        encoder_decoder        : EncoderDecoder = trainer.encoder_decoder.cpu();
         candidate_parameters    = numpy.array(candidate_parameters);
 
         # ---------------------------------------------------------------------------------------------

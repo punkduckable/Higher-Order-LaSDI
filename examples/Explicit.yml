@@ -49,6 +49,7 @@ sampler:
   type:                     'ROM_Discrepancy'
     
 parameter_space:
+  type:                     grid
   parameters:
     - name:                 A
       test_space_type:      list
@@ -61,6 +62,10 @@ parameter_space:
       log_scale:            false
   test_space:
     type:                   grid
+  grid:
+    points_per_axis:
+      A:                    2
+      w:                    2
 
 EncoderDecoder:
   type:                     ae

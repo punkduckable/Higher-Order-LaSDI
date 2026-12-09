@@ -55,6 +55,7 @@ sampler:
     eps:                    0.01
 
 parameter_space:
+  type:                     grid
   parameters:
     - name:                 laser powers
       test_space_type:      file
@@ -64,6 +65,10 @@ parameter_space:
       file:                 /p/lustre5/robertrs/AM_Agents/Generate_Data/9x9 no gas dataset/metadata.txt
   test_space:
     type:                   grid
+  grid:
+    points_per_axis:
+      laser powers:         2
+      scan speed:           2
 
 EncoderDecoder:
   type:                     cnn_3d

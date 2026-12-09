@@ -51,6 +51,7 @@ sampler:
     n_samples:              20        # Number of samples used to compute rollout stds.
 
 parameter_space:
+  type:                     grid
   parameters:
     - name:                 k
       test_space_type:      list
@@ -63,6 +64,10 @@ parameter_space:
       log_scale:            false
   test_space:
     type:                   grid
+  grid:
+    points_per_axis:
+      k:                    2
+      nu:                   2
 
 EncoderDecoder:
   type:                     autoencoder

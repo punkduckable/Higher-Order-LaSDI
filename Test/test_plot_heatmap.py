@@ -8,13 +8,14 @@ import pytest
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.append(SRC)
 
-from HLaSDI.ParameterSpace import ParameterSpace
+from HLaSDI.ParameterSpace import GridParameterSpace
 from HLaSDI.Plotting.Plot import Plot_Heatmap
-from HLaSDI.Schemas import ParameterSpaceConfig
+from HLaSDI.Schemas import GridParameterSpaceConfig
 
 
 def _parameter_space(sample_sizes):
-    config = ParameterSpaceConfig.model_validate({
+    config = GridParameterSpaceConfig.model_validate({
+        "type": "grid",
         "parameters": [
             {
                 "name": f"p{i}",
@@ -27,8 +28,9 @@ def _parameter_space(sample_sizes):
             for i, sample_size in enumerate(sample_sizes)
         ],
         "test_space": {"type": "grid"},
+        "grid": {"points_per_axis": {f"p{i}": 2 for i in range(len(sample_sizes))}},
     })
-    return ParameterSpace(config)
+    return GridParameterSpace(config)
 
 
 def test_plot_heatmap_writes_single_2d_file(tmp_path):
