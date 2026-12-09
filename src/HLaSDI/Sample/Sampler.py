@@ -22,7 +22,7 @@ LOGGER : logging.Logger = logging.getLogger(__name__);
 
 class Sampler:
     r"""
-    Base interface for greedy selection of new training parameters.
+    Base interface for selection of new training parameters.
 
     In the HLaSDI framework, a ROM consists of an EncoderDecoder model and a LatentDynamics 
     object (acting as the Encoder/Decoder and Latent Dynamics portions of the ROM, respectively). 
@@ -34,13 +34,14 @@ class Sampler:
     A `Sampler` decides which parameter point should be added to the HLaSDI training set after a
     round of training.  Concrete samplers can be intrusive, using held-out full-order solutions to
     estimate rollout error, or non-intrusive, using ROM uncertainty such as interpolated latent
-    coefficient variance.  Once `Sample(...)` appends the chosen point to the trainer's
-    `param_space.train_space`.
+    coefficient variance, or use random selection as a control. `Sample(...)` appends the
+    chosen point to the trainer's `param_space.train_space` and returns `NextStep.RunSample`.
+    It returns `NextStep.Train` without adding a point when no candidates remain.
     
-    `Generate_Training_Data(...)` generates training FOM solutions. It does this by solving 
-    the physics (stored in the passed trainer) for all training parameter combinations (stored in 
-    the train_coef attribute of the latent_dynamics attribute of the passed trainer object)) that 
-    do not already have training data and appends the solution to the trainer's U_True attribute.
+    `Generate_Training_Data(...)` uses the trainer's physics object to generate missing FOM
+    solutions for points in `trainer.param_space`. It appends solutions and time grids to
+    `U_Train`/`t_Train` and `U_Test`/`t_Test`. When a new training point already has a testing
+    solution, it copies that solution instead of generating it again.
 
     
 
@@ -48,9 +49,9 @@ class Sampler:
     Class/instance variables
     -----------------------------------------------------------------------------------------------
     
-    config : dict
-        The `sampler` configuration dictionary.  It must contain a string `type` entry and may
-        contain sampler-specific hyperparameters used by subclasses.
+    config : BaseSamplerConfig
+        The validated `sampler` config schema. It contains a string `type` field and may
+        contain sampler-specific settings used by subclasses.
     
     type : str
         Name of the concrete sampler selected by the configuration and factory code.
@@ -64,8 +65,8 @@ class Sampler:
     Subclassing
     -----------------------------------------------------------------------------------------------
     
-    To define a new greedy strategy, subclass `Sampler`, call `super().__init__(config)` in the
-    initializer, and implement:
+    To define a new strategy, subclass `Sampler`, call
+    `super().__init__(requires_stochastic_LD=..., config=config)` in the initializer, and implement:
 
     - `Sample(trainer)`: inspect the trained model, parameter space, training/test data, and any
       interpolated latent-dynamics coefficients needed by the strategy; append the selected
@@ -79,21 +80,20 @@ class Sampler:
     
     def __init__(self, requires_stochastic_LD : bool, config : BaseSamplerConfig):
         """
-        The Sampler class defines how Greedy Sampling picks new parameter combinations. 
-        We use it at the end of each round of training to pick the "worst" parameter combination, 
-        which we then add to the training set. 
+        Initialize the shared config and stochastic latent-dynamics requirement.
+
+        A sampler selects a new training parameter after each training round. The selection
+        criterion belongs to the subclass; it can use model scores or random selection.
 
         Samplers can be "intrusive" or "non-intrusive". Intrusive samplers require the true 
         solution for each testing parameter combination while non-intrusive ones do not.
 
-        Defining a Sampler sub-class is fairly simple: All you need to do is define the initializer
-        and the "Sample" method. The initializer should simply pass the Sampler config to the 
-        Sampler super class, while the "Sample" method should take a trainer object and use it to 
-        find the "worst" parameter combination (which it should then return). 
+        Subclasses define the initializer and `Sample` method. The initializer passes both
+        arguments to this base initializer. `Sample` appends a selected parameter to the
+        trainer's parameter space and returns the next workflow step, not the parameter.
 
-        The Sampler base class also includes a "Generate" method which actually generates the 
-        training solution for the new (worst) parameter combination and appends this new solution 
-        onto the trainer's U_Train and t_Train attributes.
+        The base `Generate_Training_Data` method generates or copies the selected point's
+        FOM solution and appends it to the trainer's `U_Train` and `t_Train` attributes.
 
 
 
@@ -120,10 +120,9 @@ class Sampler:
 
     def Sample(self, trainer : Trainer) -> NextStep:
         """
-        This function should take in a trainer object and identifies the "worst" combination of 
-        testing parameters (which are not in the training set). The definition of "worst" is up to
-        the sampler. It should append the "worst" parameter onto the training set in the trainer's 
-        parameter space, then return a NextStep.RunSample enum.
+        Select a testing parameter which is not in the training set. The selection criterion
+        belongs to the subclass. Append the point to the trainer's parameter space and return
+        `NextStep.RunSample`. If no candidates remain, return `NextStep.Train` without appending.
         
 
     
@@ -144,6 +143,9 @@ class Sampler:
             indicates that we have a new sample, appended it onto the train_space in the trainer's 
             parameter_space, and need to generate the FOM solution using the corresponding parameter 
             values for the IC/physics. 
+
+        NextStep.Train : NextStep
+            Continue training the current set because no testing candidates remain.
         """
 
         raise RuntimeError("Abstract method Sampler.Sample!");

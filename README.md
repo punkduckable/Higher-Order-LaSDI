@@ -126,10 +126,12 @@ In general, every `Physics`, `EncoderDecoder`, `Trainer`, and `LatentDynamics` o
   - `Autoencoder_Pair.py`: Paired autoencoder for higher-order systems (encodes multiple derivatives)
   - `CNN_3D_Autoencoder.py`: 3D convolutional autoencoder variant
 - **`src/HLaSDI/ParameterSpace.py`** – Parameter space management, grid generation, and train/test split utilities
-- **`src/HLaSDI/Sample/`** – Greedy sampling logic:
+- **`src/HLaSDI/Sample/`** – Training-parameter sampling strategies:
   - `Sampler.py`: Base `Sampler` class (selects the next training parameter during greedy sampling)
   - `FOM_Variance.py`: Selects next point by maximizing predictive variance in decoded (FOM) space
   - `FOM_Rollout.py`: Selects next point by maximizing rollout error against the true FOM (intrusive)
+  - `ROM_Discrepancy.py`: Selects next point by maximizing a non-intrusive latent-RHS discrepancy
+  - `Random.py`: Selects untrained testing points uniformly without replacement as a control
 - **`src/HLaSDI/Enums.py`** – Enumerations for workflow states (`NextStep`, `Result`)
 - **`src/HLaSDI/Interpolate/`** - GP-backed interpolation utilities for native `LatentDynamics` coefficient dictionaries at testing parameter combinations.
     - `Interpolate.py` - Sample coefficients in their native form for testing combinations
@@ -409,15 +411,37 @@ Adjust the increment, update frequency, maximum, warmup, or `trainer.n_iter` so 
 checkpoint window remains.
 
 ### Sampler Settings (`sampler`)
-- `sampler.type` selects a sampler implementation (e.g., `FOM_Variance` or `FOM_Rollout`).
-- Each sampler has its own settings block under `sampler.<TypeName>`. For example:
+- `sampler.type` selects `FOM_Variance`, `FOM_Rollout`, `ROM_Discrepancy`, or `Random`.
+- Samplers with settings use a block under `sampler.<TypeName>`:
   - `sampler.FOM_Variance.n_samples`
   - `sampler.FOM_Rollout.sample_test_LD`, `sampler.FOM_Rollout.n_samples`,
     `sampler.FOM_Rollout.normalized_FOM`, `sampler.FOM_Rollout.error_normalization`
-    - Set `sample_test_LD: true` (the default) to average the rollout error over `n_samples`
+    - Set `sample_test_LD: true` to average the rollout error over `n_samples`
       sampled latent dynamics rollouts.
     - Set `sample_test_LD: false` to skip latent-dynamics sampling and score each candidate using
       the posterior mean rollout; in this case `n_samples` can be omitted.
+- `ROM_Discrepancy` has no settings block.
+- `Random` is a control sampler. It uses only parameter values, not FOM trajectories or
+  model predictions, and works with deterministic or stochastic latent dynamics:
+
+  ```yaml
+  sampler:
+    type: Random
+    Random:
+      seed: 1234
+  ```
+
+  `Random.seed` is required and must be a nonnegative integer. It defines a random ordering
+  of the testing rows. Each call adds the first row in that order which is not already in
+  the training set. This gives uniform sampling without replacement and leaves NumPy's
+  global random state unchanged. With the same seed, testing grid, and saved training set,
+  a restart continues the same sequence without additional sampler state. Once all testing
+  points are trained, the sampler returns to training without adding a point.
+
+  This setting is independent of `parameter_space.type: random`, which selects only the
+  **initial** training set. Use distinct seeds for initial random selection and the `Random`
+  sampler so that their random orderings are not coupled. For sampler comparisons, keep the
+  initial training set fixed and repeat the control with several sampler seeds.
 
 ### Workflow Settings (`workflow`)
 - Restart capability (load from checkpoint)
@@ -988,28 +1012,34 @@ damped-spring models use `{"K", "C", "b"}`.
 Greedy sampling is implemented via `Sampler` classes in `src/HLaSDI/Sample/`. A sampler selects the next
 parameter point to add to the training set after each training round. Concrete samplers may be
 intrusive (using held-out FOM solutions) or non-intrusive (using ROM uncertainty such as
-interpolated coefficient variance).
+interpolated coefficient variance), or use random selection as a control.
 
 1. **Create a subclass** of `Sampler` in `src/HLaSDI/Sample/YourSampler.py`.
 2. **Implement required methods**:
-   - `__init__(self, config)`: Call `super().__init__(config)` and parse your sampler-specific
-     settings.
+   - `__init__(self, config)`: Call
+     `super().__init__(requires_stochastic_LD=..., config=config)` and read the sampler-specific
+     settings from the validated config schema.
    - `Sample(self, trainer) -> NextStep`: Inspect the trained model, parameter space,
      training/test data, and any interpolated latent-dynamics coefficients needed by the strategy;
      append the selected point to `trainer.param_space.train_space`; and return
-     `NextStep.RunSample`.
+     `NextStep.RunSample`. Return `NextStep.Train` without changing the parameter space when
+     no candidates remain.
    - (Optional) override `Generate_Training_Data(self, trainer)` only if you need custom
      data-generation behavior. Most samplers should reuse the base implementation, which solves
      the physics for new training points, appends `U_Train`/`t_Train`, applies normalization when
      enabled, and initializes latent-dynamics coefficients.
-3. **Register in `Initialize.py`**:
+3. **Add and register the config schema** in `Schemas.py`. Subclass `BaseSamplerConfig`,
+   give `type` a unique `Literal` value, and add the subclass to the `SamplerConfig` union.
+   Define a settings schema if the sampler needs settings.
+4. **Export the class** from `Sample/__init__.py`, including its name in `__all__`, then import
+   and register it in `Initialize.py`:
    ```python
    sampler_dict = {
        ...
        'YourSampler': YourSampler,
    }
    ```
-4. **Configure in YAML**:
+5. **Configure in YAML**:
    ```yaml
    sampler:
      type: YourSampler

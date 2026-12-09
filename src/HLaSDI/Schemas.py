@@ -1054,6 +1054,12 @@ class FOMRolloutSettings(ConfigBase):
         return self
 
 
+class RandomSamplerSettings(ConfigBase):
+    """Required seed for the random ordering of testing parameters."""
+
+    seed            : NonNegativeInt
+
+
 class FOMVarianceSamplerConfig(BaseSamplerConfig):
     type            : Literal["FOM_Variance"]
     FOM_Variance    : FOMVarianceSettings
@@ -1068,8 +1074,15 @@ class ROMDiscrepancySamplerConfig(BaseSamplerConfig):
     type            : Literal["ROM_Discrepancy"]
 
 
+class RandomSamplerConfig(BaseSamplerConfig):
+    """Select the random control sampler with an explicit seed."""
+
+    type            : Literal["Random"]
+    Random          : RandomSamplerSettings
+
+
 SamplerConfig = Annotated[
-    FOMVarianceSamplerConfig | FOMRolloutSamplerConfig | ROMDiscrepancySamplerConfig,
+    FOMVarianceSamplerConfig | FOMRolloutSamplerConfig | ROMDiscrepancySamplerConfig | RandomSamplerConfig,
     Field(discriminator = "type"),
 ]
 

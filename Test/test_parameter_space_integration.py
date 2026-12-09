@@ -18,10 +18,10 @@ sys.path.append(SRC);
 from    HLaSDI.Enums            import  NextStep;
 from    HLaSDI.ParameterSpace   import  ParameterSpace, GridParameterSpace, RandomParameterSpace;
 from    HLaSDI.Plotting.Plot    import  Plot_Heatmap;
-from    HLaSDI.Sample           import  FOM_Rollout, FOM_Variance, ROM_Discrepancy, Sampler;
+from    HLaSDI.Sample           import  FOM_Rollout, FOM_Variance, ROM_Discrepancy, Random, Sampler;
 from    HLaSDI.Schemas          import  GridParameterSpaceConfig, RandomParameterSpaceConfig;
 from    HLaSDI.Schemas          import  ExperimentConfig;
-from    HLaSDI.Schemas          import  FOMRolloutSamplerConfig, FOMVarianceSamplerConfig, ROMDiscrepancySamplerConfig;
+from    HLaSDI.Schemas          import  FOMRolloutSamplerConfig, FOMVarianceSamplerConfig, ROMDiscrepancySamplerConfig, RandomSamplerConfig;
 
 
 class _InitializationComponent:
@@ -46,14 +46,17 @@ class _InitializationComponent:
 
 @pytest.mark.parametrize('kind, space_type', [('grid', GridParameterSpace), ('random', RandomParameterSpace)])
 @pytest.mark.parametrize('restart', [False, True])
+@pytest.mark.parametrize('sampler_name', ['ROM_Discrepancy', 'Random'])
 def test_initialize_dispatches_parameter_space_and_restores_directly(
-    kind : str, space_type : type[ParameterSpace], restart : bool, monkeypatch : pytest.MonkeyPatch,
+    kind : str, space_type : type[ParameterSpace], restart : bool, sampler_name : str, monkeypatch : pytest.MonkeyPatch,
 ) -> None:
     """Pass the parameter-space schema and restart arrays to the selected concrete class."""
 
     module      : ModuleType = importlib.import_module('HLaSDI.Initialize');
     config_path : Path = Path(__file__).resolve().parent.parent / 'examples' / 'Explicit.yml';
     config_dict : dict = yaml.safe_load(config_path.read_text());
+    if sampler_name == 'Random':
+        config_dict['sampler'] = {'type' : 'Random', 'Random' : {'seed' : 13}};
     config_dict['parameter_space']['type'] = kind;
     if kind == 'random':
         config_dict['parameter_space'].pop('grid');
@@ -63,9 +66,12 @@ def test_initialize_dispatches_parameter_space_and_restores_directly(
     monkeypatch.setattr(module, 'Initialize_Physics', _InitializationComponent);
     monkeypatch.setattr(module, 'Initialize_Encoder_Decoder', _InitializationComponent);
     monkeypatch.setitem(module.encoder_decoder_load_dict, config.EncoderDecoder.type, _InitializationComponent);
-    monkeypatch.setitem(module.ld_dict, config.latent_dynamics.type, _InitializationComponent);
+    latent_dynamics : _InitializationComponent = _InitializationComponent();
+    latent_dynamics.stochastic = sampler_name != 'Random';
+    monkeypatch.setitem(module.ld_dict, config.latent_dynamics.type, Mock(return_value = latent_dynamics));
     monkeypatch.setitem(module.trainer_dict, config.trainer.type, _InitializationComponent);
-    monkeypatch.setitem(module.sampler_dict, config.sampler.type, _InitializationComponent);
+    if sampler_name != 'Random':
+        monkeypatch.setitem(module.sampler_dict, config.sampler.type, _InitializationComponent);
     restart_dict : dict = {};
     if restart:
         original : ParameterSpace = space_type(config.parameter_space);
@@ -76,9 +82,12 @@ def test_initialize_dispatches_parameter_space_and_restores_directly(
         selection : Mock = Mock(side_effect = AssertionError('Restart must not sample initial rows.'));
         monkeypatch.setattr(space_type, 'initial_train_space', selection);
 
-    trainer, _, space, _, _, _ = module.Initialize_Trainer(config, restart_dict, make_restart_checkpoint = False);
+    trainer, sampler, space, _, _, _ = module.Initialize_Trainer(config, restart_dict, make_restart_checkpoint = False);
     assert isinstance(space, space_type);
     assert trainer.args[3] is space;
+    if sampler_name == 'Random':
+        assert isinstance(sampler, Random);
+        assert sampler.seed == 13;
     if restart:
         numpy.testing.assert_array_equal(space.train_space, restart_dict['parameter_space']['train_space']);
         selection.assert_not_called();
@@ -106,7 +115,7 @@ def test_heatmap_supports_flexible_initial_training_sets(kind : str, tmp_path : 
 
 
 @pytest.mark.parametrize('kind', ['grid', 'random'])
-@pytest.mark.parametrize('sampler_name', ['FOM_Rollout', 'FOM_Variance', 'ROM_Discrepancy'])
+@pytest.mark.parametrize('sampler_name', ['FOM_Rollout', 'FOM_Variance', 'ROM_Discrepancy', 'Random'])
 def test_exhausted_testing_grid_returns_to_training_without_moving_model(
     kind : str, sampler_name : str, monkeypatch : pytest.MonkeyPatch,
 ) -> None:
@@ -129,8 +138,10 @@ def test_exhausted_testing_grid_returns_to_training_without_moving_model(
     elif sampler_name == 'FOM_Variance':
         sampler = FOM_Variance(FOMVarianceSamplerConfig.model_validate({
             'type' : 'FOM_Variance', 'FOM_Variance' : {'n_samples' : 2}}));
-    else:
+    elif sampler_name == 'ROM_Discrepancy':
         sampler = ROM_Discrepancy(ROMDiscrepancySamplerConfig.model_validate({'type' : 'ROM_Discrepancy'}));
+    else:
+        sampler = Random(RandomSamplerConfig.model_validate({'type' : 'Random', 'Random' : {'seed' : 0}}));
     encoder : torch.nn.Linear = torch.nn.Linear(1, 1);
     move    : Mock            = Mock(side_effect = AssertionError('An exhausted sampler must not move the model.'));
     monkeypatch.setattr(encoder, 'cpu', move);

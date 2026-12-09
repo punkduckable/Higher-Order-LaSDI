@@ -33,7 +33,7 @@ except ModuleNotFoundError as exc:
     KleinGordon         = None;
     Telegraphers        = None;
 
-from    HLaSDI.Sample                       import  Sampler, FOM_Rollout, FOM_Variance, ROM_Discrepancy;
+from    HLaSDI.Sample                       import  Sampler, FOM_Rollout, FOM_Variance, ROM_Discrepancy, Random;
 from    HLaSDI.Schemas                      import  ExperimentConfig, validate_experiment_config;
 
 # Set up logger.
@@ -75,7 +75,8 @@ trainer_dict = {                'First_Order_Rollout'       : First_Order_Rollou
 
 sampler_dict = {                'FOM_Rollout'               : FOM_Rollout,
                                 'FOM_Variance'              : FOM_Variance,
-                                'ROM_Discrepancy'           : ROM_Discrepancy};
+                                'ROM_Discrepancy'           : ROM_Discrepancy,
+                                'Random'                    : Random};
 
 parameter_space_dict : dict[str, type[ParameterSpace]] = {
                                 'grid'                     : GridParameterSpace,
