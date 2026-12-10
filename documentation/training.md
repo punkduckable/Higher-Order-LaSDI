@@ -12,11 +12,11 @@ artifact. It **does not run the separate plotting and evaluation script**.
 ### Run an experiment
 
 First [install the environment](installation.md). Copy a configuration from
-[`examples/`](../examples/) and set its device, data paths, and training budget.
-The example budgets are research runs, not short smoke tests.
+[`configuration/`](../configuration/) and set its device, data paths, and training budget.
+The configuration budgets are research runs, not short smoke tests.
 
 ```bash
-.venv/bin/python scripts/training/run_experiment.py --config examples/Explicit.yml
+.venv/bin/python scripts/training/run_experiment.py --config configuration/Explicit.yml
 ```
 
 Supply `--config`. A relative configuration path is relative to the current
@@ -46,7 +46,7 @@ physics type, time, and process ID. The Trainer prints the absolute path as
 ```text
 Outputs/<run_ID>/
 ├── <physics_type>.npy          # Experiment state for analysis and restart
-├── <example>.yml               # Copy of the launch configuration
+├── <configuration>.yml        # Copy of the launch configuration
 ├── <physics_type>_metrics.jsonl
 └── checkpoint/
     └── checkpoint.pt          # Selected training checkpoint

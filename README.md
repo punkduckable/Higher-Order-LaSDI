@@ -36,7 +36,7 @@ files for class interfaces and implementation details.
 ## Start here
 
 1. [Install the environment](documentation/installation.md).
-2. Choose a configuration from [`examples/`](examples/) and read the
+2. Choose a configuration from [`configuration/`](configuration/) and read the
    [configuration guide](documentation/configuration.md).
 3. [Run training](documentation/training.md), then
    [evaluate the saved model](documentation/evaluation.md).

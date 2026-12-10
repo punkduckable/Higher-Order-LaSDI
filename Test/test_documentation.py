@@ -55,6 +55,20 @@ class DocumentationTests(unittest.TestCase):
                 with self.subTest(document=document.name, path=path):
                     self.assertTrue((PROJECT_DIR / path).is_file())
 
+    def test_documented_configuration_paths_exist(self) -> None:
+        """Require YAML paths in prose and code blocks to point to existing files."""
+
+        documents: list[Path] = [PROJECT_DIR / "README.md"]
+        documents.extend(sorted((PROJECT_DIR / "documentation").rglob("*.md")))
+        for document in documents:
+            body: str = document.read_text(encoding="utf-8")
+            paths: list[str] = re.findall(
+                r"(?<![\w/])(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.yml\b", body,
+            )
+            for path in paths:
+                with self.subTest(document=document.name, path=path):
+                    self.assertTrue((PROJECT_DIR / path).is_file())
+
     def test_each_script_group_has_a_guide(self) -> None:
         """List each executable script in the guide for its group."""
 

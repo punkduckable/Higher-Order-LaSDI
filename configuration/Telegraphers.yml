@@ -15,21 +15,21 @@ trainer:
 
   Second_Order_Rollout:
     lr:                     0.001
-    gradient_clip:          10.0        # Maximum allowable gradient magnitude; will rescale gradients if exceeded.
+    gradient_clip:          10.0        # Limit the global gradient norm to this value.
 
     # p_rollout grows from p_rollout_init by dp_per_update every rollout_update_freq epochs, capped at max_p_rollout.
     p_rollout_init:         0.01
     rollout_update_freq:    10
     dp_per_update:          0.001
     max_p_rollout:          0.5         # Maximum proportion of the time window used for rollout loss.
-    n_rollouts:             8           # Number of rollable start frames to rollout per training parameter per epoch.
+    n_rollouts:             8           # Number of sampled rollout start frames per parameter and epoch.
 
     p_IC_rollout_init:      0.01
     IC_rollout_update_freq: 10
     IC_dp_per_update:       0.002
     max_p_IC_rollout:       1.0         # Maximum proportion of the time window used for IC rollout loss.
 
-    warmup_epochs:          40          # Number of epochs to warmup the learning rate after greedy sampling; checkpointing is disabled during warmup.
+    warmup_epochs:          40          # Warm up the learning rate for this many epochs; do not checkpoint during warmup.
 
     loss_weights:
       recon:                1.0
@@ -50,7 +50,9 @@ workflow:
   restart_file:             
 
 sampler:
-  type:                     'ROM_Discrepancy'
+  type:                     'Random'
+  Random:
+    seed:                   1234
 
 parameter_space:
   type:                     grid

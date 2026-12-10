@@ -117,7 +117,7 @@ def test_random_sampler_is_exported_registered_and_accepted_by_experiment_config
     assert 'ROM_Discrepancy' in __all__;
     assert all(name in vars(sys.modules['HLaSDI.Sample']) for name in __all__);
     assert sampler_dict['Random'] is Random;
-    config_path : Path = Path(__file__).resolve().parent.parent / 'examples' / 'Explicit.yml';
+    config_path : Path = Path(__file__).resolve().parent.parent / 'configuration' / 'Explicit.yml';
     raw_config  : dict = yaml.safe_load(config_path.read_text());
     raw_config['sampler'] = yaml.safe_load('type: Random\nRandom:\n  seed: 1234\n');
     config : ExperimentConfig = validate_experiment_config(raw_config);

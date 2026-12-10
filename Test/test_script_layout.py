@@ -89,16 +89,20 @@ def test_lc_helper_resolves_environment_from_its_location(tmp_path: Path) -> Non
     assert completed.stdout == "yes"
 
 
-@pytest.mark.parametrize("script_name", ["launch.slurm", "launch.flux"])
-def test_launch_stops_when_core_imports_fail(tmp_path: Path, script_name: str) -> None:
-    """Do not start training when the selected Python environment cannot load the library."""
+@pytest.mark.parametrize("script_name, config_name", [
+    ("launch.slurm", "Telegraphers.yml"), ("launch.flux", "Explicit.yml"),
+])
+def test_launch_stops_when_core_imports_fail(
+    tmp_path: Path, script_name: str, config_name: str,
+) -> None:
+    """Resolve the default configuration, then stop when library imports fail."""
 
     training_dir: Path = tmp_path / "scripts/training"
     training_dir.mkdir(parents=True)
     (training_dir / "run_experiment.py").touch()
-    examples_dir: Path = tmp_path / "examples"
-    examples_dir.mkdir()
-    (examples_dir / "test.yml").touch()
+    config_dir: Path = tmp_path / "configuration"
+    config_dir.mkdir()
+    (config_dir / config_name).touch()
     bin_dir: Path = tmp_path / ".venv/bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "activate").touch()
@@ -108,7 +112,6 @@ def test_launch_stops_when_core_imports_fail(tmp_path: Path, script_name: str) -
     script: str = (PROJECT_DIR / "scripts/launch" / script_name).read_text(encoding="utf-8")
     script = script.replace('RepositoryRoot=""', f'RepositoryRoot="{tmp_path}"')
     script = script.replace('LoadLCModules="true"', 'LoadLCModules="false"')
-    script = "\n".join('Example="test.yml"' if line.startswith('Example=') else line for line in script.splitlines())
     batch_file: Path = tmp_path / script_name
     batch_file.write_text(script, encoding="utf-8")
     completed: subprocess.CompletedProcess[str] = subprocess.run(

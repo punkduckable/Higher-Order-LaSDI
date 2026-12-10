@@ -11,7 +11,7 @@ from HLaSDI.Schemas import ExplicitPhysicsConfig, validate_experiment_config
 
 
 def test_physics_load_restores_validated_config_object():
-    config_path = os.path.join(os.path.dirname(__file__), "..", "examples", "Explicit.yml")
+    config_path = os.path.join(os.path.dirname(__file__), "..", "configuration", "Explicit.yml")
     with open(config_path, "r") as f:
         experiment_config = validate_experiment_config(yaml.safe_load(f))
 
@@ -28,7 +28,7 @@ def test_physics_load_restores_validated_config_object():
 
 
 def test_physics_load_accepts_already_validated_config_object():
-    config_path = os.path.join(os.path.dirname(__file__), "..", "examples", "Explicit.yml")
+    config_path = os.path.join(os.path.dirname(__file__), "..", "configuration", "Explicit.yml")
     with open(config_path, "r") as f:
         experiment_config = validate_experiment_config(yaml.safe_load(f))
 

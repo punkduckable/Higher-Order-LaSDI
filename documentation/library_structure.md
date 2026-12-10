@@ -11,7 +11,7 @@ scripts/
   evaluation/    # Artifact evaluation and plotting
   launch/        # Scheduler templates and LC environment helper
   utilities/     # Metrics conversion and source counts
-examples/        # YAML experiment configurations
+configuration/   # YAML experiment configurations
 Test/            # Automated tests and diagnostic notebooks
 documentation/   # User and development guides
 Outputs/         # Generated run directories; not source code
@@ -120,7 +120,7 @@ import yaml
 from HLaSDI.Initialize import Initialize_Trainer
 from HLaSDI.Schemas import ExperimentConfig, validate_experiment_config
 
-config_path: Path = Path("examples/Explicit.yml")
+config_path: Path = Path("configuration/Explicit.yml")
 config: ExperimentConfig = validate_experiment_config(
     yaml.safe_load(config_path.read_text(encoding="utf-8"))
 )

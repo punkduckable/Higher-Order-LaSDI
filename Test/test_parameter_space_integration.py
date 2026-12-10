@@ -53,7 +53,7 @@ def test_initialize_dispatches_parameter_space_and_restores_directly(
     """Pass the parameter-space schema and restart arrays to the selected concrete class."""
 
     module      : ModuleType = importlib.import_module('HLaSDI.Initialize');
-    config_path : Path = Path(__file__).resolve().parent.parent / 'examples' / 'Explicit.yml';
+    config_path : Path = Path(__file__).resolve().parent.parent / 'configuration' / 'Explicit.yml';
     config_dict : dict = yaml.safe_load(config_path.read_text());
     if sampler_name == 'Random':
         config_dict['sampler'] = {'type' : 'Random', 'Random' : {'seed' : 13}};

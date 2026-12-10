@@ -2,9 +2,9 @@ __pycache__
 .DS_Store
 *.egg-info
 dist
-examples/data
-examples/results
-examples/checkpoint
+configuration/data
+configuration/results
+configuration/checkpoint
 *.npy
 src/Physics/PyMFEM/VisIt
 build

@@ -217,9 +217,9 @@ def test_batch_scripts_archive_outputs_together(
     scripts_dir: Path = tmp_path / "scripts"
     for group in ("training", "evaluation", "utilities", "launch"):
         (scripts_dir / group).mkdir(parents=True)
-    examples_dir: Path = tmp_path / "examples"
-    examples_dir.mkdir()
-    (examples_dir / "test.yml").write_text("test: true\n", encoding="utf-8")
+    config_dir: Path = tmp_path / "configuration"
+    config_dir.mkdir()
+    (config_dir / "test.yml").write_text("test: true\n", encoding="utf-8")
     bin_dir: Path = tmp_path / ".venv/bin"
     bin_dir.mkdir(parents=True)
     (bin_dir / "activate").write_text("", encoding="utf-8")
@@ -237,6 +237,8 @@ def test_batch_scripts_archive_outputs_together(
     (scripts_dir / "training/run_experiment.py").write_text(
         "from pathlib import Path\n"
         "import sys\n"
+        "assert sys.argv[1:] == ['--config', str(Path('configuration/test.yml').resolve())]\n"
+        "assert Path(sys.argv[2]).read_text() == 'test: true\\n'\n"
         "run_dir = Path('Outputs/test_run').resolve()\n"
         "run_dir.mkdir(parents=True)\n"
         "print(f'Results directory:     {run_dir}', file=sys.stderr)\n"
@@ -268,7 +270,7 @@ def test_batch_scripts_archive_outputs_together(
     script = script.replace('LoadLCModules="true"', 'LoadLCModules="false"')
     if root_source == "explicit":
         script = script.replace('RepositoryRoot=""', f'RepositoryRoot="{tmp_path}"')
-    script = "\n".join('Example="test.yml"' if line.startswith('Example=') else line for line in script.splitlines())
+    script = "\n".join('Config="test.yml"' if line.startswith('Config=') else line for line in script.splitlines())
     batch_file: Path = (
         scripts_dir / "launch" / script_name if root_source == "script"
         else tmp_path / script_name

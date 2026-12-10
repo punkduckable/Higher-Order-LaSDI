@@ -36,17 +36,17 @@ set -u
 # ==========================================================================
 
 # Set these values before you submit the job.
-# Name of the example file in ./examples. Include the .yml extension.
-Example="Explicit.yml"
+# Name of the configuration file in ./configuration. Include the .yml extension.
+Config="Explicit.yml"
 
 # Absolute path to the repository. Leave empty for automatic path detection.
 # Set this value if the scheduler copies this file to a temporary directory
 # and the submission directory is not the repository root.
 RepositoryRoot=""
 
-# Directory containing example YAML files. Relative paths are interpreted
+# Directory containing YAML configuration files. Relative paths are interpreted
 # relative to RepositoryRoot.
-ExamplesDir="examples"
+ConfigDir="configuration"
 
 # Python log names. The job creates these files in the repository root.
 # After analysis, it moves them to Outputs/<run_ID>/ if that directory exists.
@@ -137,29 +137,29 @@ fi
 # All Python commands use this interpreter. This job does not run uv sync.
 PYTHON="${REPO_ROOT}/.venv/bin/python"
 
-if [[ "$ExamplesDir" == /* ]]; then
-    EXAMPLES_PATH="$ExamplesDir"
+if [[ "$ConfigDir" == /* ]]; then
+    CONFIG_PATH="$ConfigDir"
 else
-    EXAMPLES_PATH="${REPO_ROOT}/${ExamplesDir}"
+    CONFIG_PATH="${REPO_ROOT}/${ConfigDir}"
 fi
 
-if [[ ! "$Example" == *.yml ]]; then
-    echo "ERROR: Example must include the .yml extension: ${Example}" >&2
+if [[ ! "$Config" == *.yml ]]; then
+    echo "ERROR: Config must include the .yml extension: ${Config}" >&2
     exit 2
 fi
 
-if [[ ! -d "$EXAMPLES_PATH" ]]; then
-    echo "ERROR: examples directory not found: ${EXAMPLES_PATH}" >&2
-    echo "Set ExamplesDir in this script to the directory containing YAML examples." >&2
+if [[ ! -d "$CONFIG_PATH" ]]; then
+    echo "ERROR: configuration directory not found: ${CONFIG_PATH}" >&2
+    echo "Set ConfigDir in this script to the directory containing YAML configurations." >&2
     exit 2
 fi
 
-CONFIG_FILE="${EXAMPLES_PATH}/${Example}"
+CONFIG_FILE="${CONFIG_PATH}/${Config}"
 
-if [[ "$Example" == */* || ! -f "$CONFIG_FILE" ]]; then
-    echo "ERROR: Example must be a file in ${EXAMPLES_PATH}: ${Example}" >&2
-    echo "Available examples:" >&2
-    find "$EXAMPLES_PATH" -maxdepth 1 -type f -name '*.yml' -printf '  %f\n' | sort >&2
+if [[ "$Config" == */* || ! -f "$CONFIG_FILE" ]]; then
+    echo "ERROR: Config must be a file in ${CONFIG_PATH}: ${Config}" >&2
+    echo "Available configurations:" >&2
+    find "$CONFIG_PATH" -maxdepth 1 -type f -name '*.yml' -printf '  %f\n' | sort >&2
     exit 2
 fi
 
@@ -285,7 +285,7 @@ if [[ -n "$ARCHIVE_DIR" && -d "$ARCHIVE_DIR" ]]; then
     # ======================================================================
     # 9. Convert scalar metrics to TensorBoard event files
     # ======================================================================
-    
+
     # Conversion is optional. A conversion failure produces a warning only.
     # Event files stay in this run's tb_runs/ directory.
     METRICS_FILE="$(

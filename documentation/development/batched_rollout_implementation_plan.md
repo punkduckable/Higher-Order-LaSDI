@@ -491,10 +491,10 @@ Expected files:
 ```text
 src/HLaSDI/Schemas.py
 src/HLaSDI/LatentDynamics/SOME.py
-examples/KleinGordon.yml
-examples/Telegraphers.yml
-examples/Telegraphers_Profile.yml
-examples/WaveEquation.yml
+configuration/KleinGordon.yml
+configuration/Telegraphers.yml
+configuration/Telegraphers_Profile.yml
+configuration/WaveEquation.yml
 Test/test_latent_dynamics_rhs.py
 Test/test_config_schemas.py
 ```

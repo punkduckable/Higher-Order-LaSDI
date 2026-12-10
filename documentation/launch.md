@@ -21,7 +21,8 @@ scheduler defaults. Edit their scheduler and user settings for your machine.
    resource requests, and wall time. SLURM currently requests one GPU. Check the
    Flux GPU allocation rules for your queue; its template does not specify an
    explicit GPU count.
-3. In section 2, set `Example` to a file name with the `.yml` extension.
+3. In section 2, set `Config` to a file name in `configuration/` with the `.yml`
+   extension.
 4. Set the YAML device, paths, and training budget. Allow wall time for analysis
    and animations after training.
 5. Submit from the repository root:
@@ -43,9 +44,9 @@ also checks whether it can construct the physics component selected by the YAML.
 
 | Setting | Meaning |
 | --- | --- |
-| `Example` | File name inside `ExamplesDir`; do not include directory components |
+| `Config` | File name inside `ConfigDir`; do not include directory components |
 | `RepositoryRoot` | Absolute checkout path; leave empty for automatic detection |
-| `ExamplesDir` | YAML directory; relative paths use the repository root |
+| `ConfigDir` | YAML directory, initially `configuration/`; relative paths use the repository root |
 | `STDOUT_FILE`, `STDERR_FILE` | Python log names, including the scheduler job ID |
 | `LoadLCModules` | Set to `false` when you supply the environment yourself |
 | `LCCompilerModule`, `LCMPIModule` | Modules used to build and run MPI-dependent packages |

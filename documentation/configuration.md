@@ -17,7 +17,7 @@ Every configuration file requires seven sections:
 - `physics`: Defines the full-order model that supplies training trajectories.
 
 To create a configuration, copy and modify a YAML file from
-[`examples/`](../examples/). This approach helps you include all required fields.
+[`configuration/`](../configuration/). This approach helps you include all required fields.
 Names are case-sensitive, including `EncoderDecoder`.
 
 [`Schemas.py`](../src/HLaSDI/Schemas.py) defines the accepted fields and validates
@@ -59,7 +59,7 @@ Weak form changes the training residual, not the
 simulated differential equation. Switching SINDy requires a physics object
 with `switch_time`; currently this is `Thermal`.
 
-The examples include Explicit, Burgers, Burgers2D, Thermal, Advection,
+The configurations include Explicit, Burgers, Burgers2D, Thermal, Advection,
 WaveEquation, KleinGordon, Telegraphers, and NonlinearElasticity. Check each
 file's actual `physics.type`: a file name does not define the component order.
 See [Installation](installation.md) for external data and solver requirements.

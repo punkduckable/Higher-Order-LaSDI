@@ -13,16 +13,20 @@ sys.path.append(SRC)
 from HLaSDI.Schemas import WeakSOMELatentDynamicsConfig, validate_experiment_config
 
 
-EXAMPLES = Path(__file__).resolve().parent.parent / "examples"
+CONFIGURATION_DIR: Path = Path(__file__).resolve().parent.parent / "configuration"
 
 
 def _load_example(name: str) -> dict:
-    with open(EXAMPLES / name, "r") as f:
+    with open(CONFIGURATION_DIR / name, "r") as f:
         return yaml.safe_load(f)
 
 
-def test_all_example_configs_validate():
-    for path in sorted(EXAMPLES.glob("*.yml")):
+def test_all_configs_validate() -> None:
+    """Validate every shipped YAML file and reject a missing configuration directory."""
+
+    paths: list[Path] = sorted(CONFIGURATION_DIR.glob("*.yml"))
+    assert paths, f"No YAML configurations found in {CONFIGURATION_DIR}"
+    for path in paths:
         with open(path, "r") as f:
             validated = validate_experiment_config(yaml.safe_load(f))
         assert validated.trainer.type
