@@ -156,7 +156,7 @@ def test_exhausted_testing_grid_returns_to_training_without_moving_model(
 def test_workflow_continues_training_after_candidate_exhaustion() -> None:
     """Reach the training budget when every greedy step returns Train instead of a new point."""
 
-    module : ModuleType = importlib.import_module('scripts.run_experiment');
+    module : ModuleType = importlib.import_module('scripts.training.run_experiment');
     trainer : _WorkflowTrainer = _WorkflowTrainer();
     sampler : SimpleNamespace  = SimpleNamespace(Sample = Mock(return_value = NextStep.Train));
     assert module.step(trainer, sampler, NextStep.PickSample, {}) is NextStep.PickSample;

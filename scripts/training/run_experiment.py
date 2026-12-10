@@ -8,7 +8,7 @@ from    pathlib                     import  Path;
 import  shutil;
 
 # Expose `src/` as the import root for the HLaSDI package.
-PROJECT_DIR         : Path  = Path(__file__).resolve().parent.parent;
+PROJECT_DIR         : Path  = Path(__file__).resolve().parents[2];
 SRC_Path            : str   = str(PROJECT_DIR / "src");
 
 if(SRC_Path not in sys.path):

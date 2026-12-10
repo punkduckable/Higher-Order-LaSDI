@@ -13,7 +13,7 @@ import  torch;
 import  matplotlib.pyplot           as      plt;
 
 # Expose `src/` as the import root for the HLaSDI package.
-PROJECT_DIR         : Path  = Path(__file__).resolve().parent.parent;
+PROJECT_DIR         : Path  = Path(__file__).resolve().parents[2];
 SRC_Path            : str   = str(PROJECT_DIR / "src");
 
 if(SRC_Path not in sys.path):
@@ -57,7 +57,7 @@ def analyze_experiment(artifact_path : str, make_train_rel_error_heatmap: bool =
     Loads a saved experiment artifact and runs the post-processing/plotting portion of the LaSDI
     workflow.
 
-    The artifact should be the ``.npy`` file written by ``scripts/run_experiment.py`` after
+    The artifact should be the ``.npy`` file written by ``scripts/training/run_experiment.py`` after
     training. It must contain the serialized config, parameter space, physics object,
     encoder_decoder, latent dynamics model, and trainer data needed to reproduce the plotting
     state. This function intentionally disables the restart checkpoint side effect when loading the

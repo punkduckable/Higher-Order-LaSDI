@@ -1,15 +1,22 @@
 #!/bin/bash
 #
-# SLURM input deck for running Higher-Order-LaSDI from the queue.
+# Run Higher-Order LaSDI with SLURM.
 #
-# Submit with:
-#   sbatch run_higher_order_lasdi.slurm
+# Submit from the repository root:
+#   sbatch scripts/launch/launch.slurm
 #
-# Edit the "User settings" section below before submitting. In particular,
-# set Example to the name of a .yml file that exists in ./examples.
+# This job runs training, analyzes the saved artifact, archives Python logs,
+# and converts scalar metrics to TensorBoard event files.
+# Read documentation/launch.md before the first submission.
+# Edit sections 1 and 2 for your machine and experiment.
+#
+# ==========================================================================
+# 1. Scheduler settings
+# ==========================================================================
 
-# ----------------------------- SLURM settings -----------------------------
+# Keep scheduler directives before all executable shell statements.
 # Adjust these defaults for your machine/partition/account as needed.
+#
 #SBATCH --job-name=HigherOrderLaSDI
 #SBATCH --partition=pbatch
 #SBATCH --nodes=1
@@ -28,38 +35,49 @@
 
 set -u
 
-# ----------------------------- User settings ------------------------------
+# ==========================================================================
+# 2. User settings
+# ==========================================================================
+
+# Set these values before you submit the job.
 # Name of the example file in ./examples. Include the .yml extension.
 Example="Telegraphers.yml"
 
-# Repository root. Leave empty to auto-detect. If auto-detection fails on your
-# system, set this to the absolute path of the Higher-Order-LaSDI checkout, e.g.
-# RepositoryRoot="/g/g20/robertrs/lustre1/AI4NS/Higher-Order-LaSDI"
+# Absolute path to the repository. Leave empty for automatic path detection.
+# Set this value if the scheduler copies this file to a temporary directory
+# and the submission directory is not the repository root.
 RepositoryRoot=""
 
 # Directory containing example YAML files. Relative paths are interpreted
 # relative to RepositoryRoot.
 ExamplesDir="examples"
 
-# Python stdout/stderr files. These are created in the repository root and
-# moved into this run's output directory after training/analysis finishes.
+# Python log names. The job creates these files in the repository root.
+# After analysis, it moves them to Outputs/<run_ID>/ if that directory exists.
+# The scheduler log files stay in the scheduler's output location.
 STDOUT_FILE="HLaSDI_${SLURM_JOB_ID:-manual}_stdout.txt"
 STDERR_FILE="HLaSDI_${SLURM_JOB_ID:-manual}_stderr.txt"
 
-# LC module environment used when PyMFEM/mpi4py were built. Keep these modules
-# consistent with the install environment, especially for PyMFEM examples.
+# Livermore Computing (LC) compiler and MPI modules.
+# Use the same modules that you used to build mpi4py and PyMFEM.
+# On a machine without LC modules, set LoadLCModules to "false".
+# This setting does not install Python packages or change the selected device.
 LoadLCModules="true"
 LCCompilerModule="intel-classic/2021.6.0"
 LCMPIModule="mvapich2/2.3.7"
 
 
-# ----------------------------- Run workflow -------------------------------
+# ==========================================================================
+# 3. Find the repository root
+# ==========================================================================
+
+# Resolve paths before you load modules or start Python.
+# See documentation/launch.md for the path search order.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# SLURM may execute a copied version of this script from a spool directory, so
-# "${BASH_SOURCE[0]}" is not always the repository path. Prefer an explicit
-# RepositoryRoot if provided, then the sbatch submission directory, then the
-# script directory for interactive/manual runs.
+# SLURM can execute a copy of this script from a temporary directory.
+# Search RepositoryRoot, HLASDI_REPO_ROOT, and SLURM_SUBMIT_DIR first.
+# Then search the repository path relative to this script.
 candidate_roots=()
 if [[ -n "$RepositoryRoot" ]]; then
     candidate_roots+=("$RepositoryRoot")
@@ -70,11 +88,13 @@ fi
 if [[ -n "${SLURM_SUBMIT_DIR:-}" ]]; then
     candidate_roots+=("$SLURM_SUBMIT_DIR")
 fi
-candidate_roots+=("$SCRIPT_DIR")
+# The parent of scripts/launch/ is scripts/. Its parent is the repository.
+# Also accept SCRIPT_DIR when the user keeps a copy at the repository root.
+candidate_roots+=("$SCRIPT_DIR/../.." "$SCRIPT_DIR")
 
 REPO_ROOT=""
 for candidate in "${candidate_roots[@]}"; do
-    if [[ -f "${candidate}/scripts/run_experiment.py" ]]; then
+    if [[ -f "${candidate}/scripts/training/run_experiment.py" ]]; then
         REPO_ROOT="$(cd "$candidate" && pwd)"
         break
     fi
@@ -88,6 +108,11 @@ fi
 
 cd "$REPO_ROOT" || exit 1
 
+# ==========================================================================
+# 4. Load the compiler and MPI environment
+# ==========================================================================
+
+# Do not mix MPI implementations between installation and job execution.
 if [[ "$LoadLCModules" == "true" ]]; then
     # Batch shells may not initialize the LC module command by default.
     if ! command -v module >/dev/null 2>&1; then
@@ -110,6 +135,11 @@ if [[ "$LoadLCModules" == "true" ]]; then
     export MV2_USE_THREAD_WARNING=0
 fi
 
+# ==========================================================================
+# 5. Check the configuration and Python environment
+# ==========================================================================
+
+# All Python commands use this interpreter. This job does not run uv sync.
 PYTHON="${REPO_ROOT}/.venv/bin/python"
 
 if [[ "$ExamplesDir" == /* ]]; then
@@ -140,7 +170,8 @@ fi
 
 if [[ ! -x "$PYTHON" ]]; then
     echo "ERROR: Python environment not found at $PYTHON" >&2
-    echo "Run 'uv sync --python 3.11 --extra pymfem' in the repository root before submitting this job." >&2
+    echo "Run 'uv sync --python 3.11 --extra viz' in the repository root before submission." >&2
+    echo "For PyMFEM installation, see documentation/pymfem.md." >&2
     exit 2
 fi
 
@@ -150,9 +181,13 @@ fi
 # shellcheck disable=SC1091
 source "${REPO_ROOT}/.venv/bin/activate"
 
-# Preflight the exact Python environment used by the job. This catches PyMFEM
-# environment mismatches before launching the full workflow.
-"$PYTHON" -c 'import sys; print("Python:", sys.executable); import mfem; print("mfem:", mfem.__file__)'
+# Check core package imports before training. PyMFEM is optional; the selected
+# physics solver checks its own dependencies during workflow initialization.
+if ! PYTHONPATH="${REPO_ROOT}/src" "$PYTHON" -c \
+    'import sys; import HLaSDI.Initialize; print("Python:", sys.executable)'; then
+    echo "ERROR: Python cannot import the HLaSDI workflow dependencies." >&2
+    exit 2
+fi
 
 echo "Starting Higher-Order-LaSDI job at $(date)"
 echo "Repository: ${REPO_ROOT}"
@@ -164,14 +199,27 @@ echo "Stderr:     ${STDERR_FILE}"
 # Use a non-interactive Matplotlib backend for batch jobs.
 export MPLBACKEND=Agg
 
+# ==========================================================================
+# 6. Run training
+# ==========================================================================
+
+# Save the start time so analysis selects an artifact from this job only.
+# Keep the exit code. Do not use "set -e": log archival must run after failure.
 RUN_START_EPOCH="$(date +%s)"
 
 echo "Launching training workflow (LaSDI) at $(date)"
-"$PYTHON" scripts/run_experiment.py --config "$CONFIG_FILE" > "$STDOUT_FILE" 2> "$STDERR_FILE"
+"$PYTHON" scripts/training/run_experiment.py \
+    --config "$CONFIG_FILE" > "$STDOUT_FILE" 2> "$STDERR_FILE"
 workflow_status=$?
 
 echo "Training workflow finished at $(date) with exit code ${workflow_status}"
 
+# ==========================================================================
+# 7. Find this run's output directory and run analysis
+# ==========================================================================
+
+# The Trainer reports its absolute output path in the Python logs.
+# Use that path, not the newest directory from another job.
 RUN_RESULTS_DIR="$(
     sed -n 's/^.*Results directory:[[:space:]]*//p' "$STDERR_FILE" "$STDOUT_FILE" 2>/dev/null | tail -n 1
 )"
@@ -181,6 +229,8 @@ else
     echo "WARNING: could not determine run-specific output directory from workflow logs." >&2
 fi
 
+# Run analysis only after successful training and a new artifact.
+# A missing artifact is an analysis failure, not a successful empty result.
 ARTIFACT_FILE=""
 analysis_status=0
 if [[ "$workflow_status" -eq 0 ]]; then
@@ -198,17 +248,26 @@ print(max(files, key=lambda p: p.stat().st_mtime).resolve() if files else "")' "
     if [[ -n "$ARTIFACT_FILE" && -f "$ARTIFACT_FILE" ]]; then
         echo "Launching analysis workflow at $(date)"
         echo "Artifact: ${ARTIFACT_FILE}"
-        "$PYTHON" scripts/analyze_experiment.py --artifact "$ARTIFACT_FILE" >> "$STDOUT_FILE" 2>> "$STDERR_FILE"
+        "$PYTHON" scripts/evaluation/analyze_experiment.py \
+            --artifact "$ARTIFACT_FILE" >> "$STDOUT_FILE" 2>> "$STDERR_FILE"
         analysis_status=$?
         echo "Analysis workflow finished at $(date) with exit code ${analysis_status}"
     else
-        echo "ERROR: training succeeded, but no new serialized experiment artifact was found in the run's Outputs directory." >&2
+        echo "ERROR: training succeeded, but this run has no new experiment artifact." >&2
+        echo "Check the Python logs and the run's Outputs directory." >&2
         analysis_status=2
     fi
 else
     echo "Skipping analysis because training failed." >&2
 fi
 
+# ==========================================================================
+# 8. Archive Python logs
+# ==========================================================================
+
+# Archive available logs even if training or analysis failed.
+# Do not replace an existing destination file. If the output directory is
+# unknown, leave the logs in the repository root for inspection.
 echo "Archiving Python logs..."
 
 ARCHIVE_DIR="$RUN_RESULTS_DIR"
@@ -227,6 +286,12 @@ if [[ -n "$ARCHIVE_DIR" && -d "$ARCHIVE_DIR" ]]; then
         fi
     done
 
+    # ======================================================================
+    # 9. Convert scalar metrics to TensorBoard event files
+    # ======================================================================
+
+    # Conversion is optional. A conversion failure produces a warning only.
+    # Event files stay in this run's tb_runs/ directory.
     METRICS_FILE="$(
         "$PYTHON" -c 'from pathlib import Path; import sys
 run_dir = Path(sys.argv[1])
@@ -242,7 +307,7 @@ print(metrics_files[-1].resolve() if metrics_files else "")' "$ARCHIVE_DIR"
         echo "Building TensorBoard files at $(date)"
         echo "Metrics: ${METRICS_FILE}"
         echo "Logdir:  ${TB_LOGDIR}"
-        "$PYTHON" scripts/jsonl_to_tensorboard.py "$METRICS_FILE" --logdir "$TB_LOGDIR"
+        "$PYTHON" scripts/utilities/jsonl_to_tensorboard.py "$METRICS_FILE" --logdir "$TB_LOGDIR"
         tensorboard_status=$?
         if [[ "$tensorboard_status" -ne 0 ]]; then
             echo "WARNING: jsonl_to_tensorboard.py exited with code ${tensorboard_status}" >&2
@@ -254,6 +319,12 @@ else
     echo "WARNING: could not determine run-specific output directory for log archival/TensorBoard conversion." >&2
 fi
 
+# ==========================================================================
+# 10. Return the job status
+# ==========================================================================
+
+# Training failure takes priority. Otherwise, return the analysis status.
+# TensorBoard conversion does not change the job status.
 if [[ "$workflow_status" -ne 0 ]]; then
     exit "$workflow_status"
 fi

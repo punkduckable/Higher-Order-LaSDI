@@ -6,8 +6,8 @@ from __future__ import annotations
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[1]
-TARGET_DIRS = ("scripts", "Test", "src")
+ROOT: Path = Path(__file__).resolve().parents[2]
+TARGET_DIRS: tuple[str, ...] = ("scripts", "Test", "src")
 
 
 def count_lines(path: Path) -> int:

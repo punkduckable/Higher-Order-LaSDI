@@ -13,17 +13,17 @@ import torch
 
 PROJECT_DIR: Path = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_DIR / "src"))
-sys.path.insert(0, str(PROJECT_DIR / "scripts"))
+sys.path.insert(0, str(PROJECT_DIR))
 
 from HLaSDI.Schemas import BaseTrainerConfig
 from HLaSDI.Trainer.Trainer import Trainer
-from jsonl_to_tensorboard import default_logdir
-from run_experiment import Save
-import run_experiment
+from scripts.utilities.jsonl_to_tensorboard import default_logdir
+from scripts.training.run_experiment import Save
+from scripts.training import run_experiment
 
 trainer_module = importlib.import_module("HLaSDI.Trainer.Trainer")
 animate_module = importlib.import_module("HLaSDI.Plotting.Animate")
-analyze_module = importlib.import_module("analyze_experiment")
+analyze_module = importlib.import_module("scripts.evaluation.analyze_experiment")
 
 
 @pytest.fixture
@@ -206,15 +206,17 @@ def test_tensorboard_default_stays_with_metrics(tmp_path: Path) -> None:
     assert default_logdir(metrics_path) == metrics_path.parent / "tb_runs"
 
 
-@pytest.mark.parametrize("script_name", ["run_higher_order_lasdi.slurm", "run_higher_order_lasdi.flux"])
+@pytest.mark.parametrize("script_name", ["launch.slurm", "launch.flux"])
 @pytest.mark.parametrize("workflow_status", [0, 7])
+@pytest.mark.parametrize("root_source", ["explicit", "script", "submission", "environment"])
 def test_batch_scripts_archive_outputs_together(
-    tmp_path: Path, script_name: str, workflow_status: int,
+    tmp_path: Path, script_name: str, workflow_status: int, root_source: str,
 ) -> None:
     """Batch jobs keep Python logs and TensorBoard files in the selected run directory."""
 
     scripts_dir: Path = tmp_path / "scripts"
-    scripts_dir.mkdir()
+    for group in ("training", "evaluation", "utilities", "launch"):
+        (scripts_dir / group).mkdir(parents=True)
     examples_dir: Path = tmp_path / "examples"
     examples_dir.mkdir()
     (examples_dir / "test.yml").write_text("test: true\n", encoding="utf-8")
@@ -222,17 +224,17 @@ def test_batch_scripts_archive_outputs_together(
     bin_dir.mkdir(parents=True)
     (bin_dir / "activate").write_text("", encoding="utf-8")
     python: Path = bin_dir / "python"
-    # Use the test interpreter for embedded Python, but skip the cluster-only mfem preflight.
+    # Use the test interpreter for embedded Python. The temporary repo has no package.
     python.write_text(
         f"#!{sys.executable}\n"
         "import os, sys\n"
-        "if sys.argv[1] == '-c' and 'import mfem' in sys.argv[2]:\n"
+        "if sys.argv[1] == '-c' and 'import HLaSDI.Initialize' in sys.argv[2]:\n"
         "    sys.exit(0)\n"
         "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n",
         encoding="utf-8",
     )
     python.chmod(0o755)
-    (scripts_dir / "run_experiment.py").write_text(
+    (scripts_dir / "training/run_experiment.py").write_text(
         "from pathlib import Path\n"
         "import sys\n"
         "run_dir = Path('Outputs/test_run').resolve()\n"
@@ -245,7 +247,7 @@ def test_batch_scripts_archive_outputs_together(
         + f"sys.exit({workflow_status})\n",
         encoding="utf-8",
     )
-    (scripts_dir / "analyze_experiment.py").write_text(
+    (scripts_dir / "evaluation/analyze_experiment.py").write_text(
         "from pathlib import Path\n"
         "import sys\n"
         "figures = Path(sys.argv[2]).parent / 'Figures'\n"
@@ -254,7 +256,7 @@ def test_batch_scripts_archive_outputs_together(
         "print('analysis stdout')\n",
         encoding="utf-8",
     )
-    (scripts_dir / "jsonl_to_tensorboard.py").write_text(
+    (scripts_dir / "utilities/jsonl_to_tensorboard.py").write_text(
         "from pathlib import Path\n"
         "import sys\n"
         "logdir = Path(sys.argv[3])\n"
@@ -262,14 +264,28 @@ def test_batch_scripts_archive_outputs_together(
         "(logdir / 'events.test').touch()\n",
         encoding="utf-8",
     )
-    script: str = (PROJECT_DIR / script_name).read_text(encoding="utf-8")
+    script: str = (PROJECT_DIR / "scripts/launch" / script_name).read_text(encoding="utf-8")
     script = script.replace('LoadLCModules="true"', 'LoadLCModules="false"')
-    script = script.replace('RepositoryRoot=""', f'RepositoryRoot="{tmp_path}"')
+    if root_source == "explicit":
+        script = script.replace('RepositoryRoot=""', f'RepositoryRoot="{tmp_path}"')
     script = "\n".join('Example="test.yml"' if line.startswith('Example=') else line for line in script.splitlines())
-    batch_file: Path = tmp_path / script_name
+    batch_file: Path = (
+        scripts_dir / "launch" / script_name if root_source == "script"
+        else tmp_path / script_name
+    )
     batch_file.write_text(script, encoding="utf-8")
+    outside_dir: Path = tmp_path / "outside"
+    outside_dir.mkdir()
+    env: dict[str, str] = {
+        key: value for key, value in os.environ.items()
+        if key not in {"HLASDI_REPO_ROOT", "SLURM_SUBMIT_DIR", "FLUX_SUBMIT_CWD", "FLUX_JOB_CWD"}
+    }
+    if root_source == "submission":
+        env["SLURM_SUBMIT_DIR" if script_name.endswith("slurm") else "FLUX_SUBMIT_CWD"] = str(tmp_path)
+    elif root_source == "environment":
+        env["HLASDI_REPO_ROOT"] = str(tmp_path)
     completed: subprocess.CompletedProcess[str] = subprocess.run(
-        ["bash", str(batch_file)], cwd=tmp_path, env={**os.environ, "MPLBACKEND": "Agg"},
+        ["bash", str(batch_file)], cwd=outside_dir, env={**env, "MPLBACKEND": "Agg"},
         capture_output=True, text=True, timeout=30,
     )
 
