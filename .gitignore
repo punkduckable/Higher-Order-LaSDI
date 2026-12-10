@@ -8,7 +8,6 @@ examples/checkpoint
 *.npy
 src/Physics/PyMFEM/VisIt
 build
-docs/build
 *.mp4
 *.png
 checkpoint/*
@@ -22,7 +21,7 @@ Outputs/*
 .vscode/settings.json
 dconf/user
 slirp.out
-env_lc.sh
+/env_lc.sh
 .codex
 *_stderr.txt
 *_stdout.txt
