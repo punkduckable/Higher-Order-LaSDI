@@ -2,10 +2,10 @@
 
 [Back to overview](../README.md)
 
-PyMFEM supplies the optional finite-element physics solvers. The project extra
-installs build prerequisites, not the `mfem` package itself. This guide retains
-the PyMFEM `v_4.7.0.1` build used by the library. It is not a promise of compatibility
-with every compiler or cluster. Use Python 3.11 and one consistent MPI toolchain.
+PyMFEM supplies the optional finite-element physics solvers. The `pymfem` extra
+installs build prerequisites, not the `mfem` package itself. These instructions
+build PyMFEM `v_4.7.0.1` with Python 3.11. Compiler and cluster requirements can
+differ. Use one consistent MPI toolchain.
 
 ## 1. Create the environment
 
@@ -44,7 +44,7 @@ cluster modules. Check the wrapper output with `mpicc -show` or
 `mpicc --showme:link` as supported by your MPI implementation.
 
 Do not mix OpenMPI, MVAPICH2, or an Anaconda MPI library. mpi4py and PyMFEM must
-link to the same MPI installation that will be loaded at runtime.
+link to the same MPI installation that you load at runtime.
 
 ## 3. Build mpi4py against the selected MPI
 
@@ -121,7 +121,8 @@ unrelated solver installation.
 
 ## 5. Use the environment after installation
 
-The `.venv` persists across logins. Loaded modules do not. Load the same compiler
+The `.venv` persists across logins. The shell does not preserve loaded modules.
+Load the same compiler
 and MPI modules in every interactive session and batch job. Edit and source
 [`scripts/launch/env_lc.sh`](../scripts/launch/env_lc.sh) for interactive use;
 match the module settings in the [batch scripts](launch.md).

@@ -89,14 +89,15 @@ The dynamics object also owns its interpolator. Training rows use exact stored
 coefficients. Other rows use posterior means, or samples when `sample=True`.
 The interpolator requires consistent coefficient names and shapes across rows.
 
-CABLE and SOME instead own global expert tensors and gate networks. They are
-deterministic and do not use per-row `train_coefs` or a GP posterior.
+CABLE and SOME instead own global expert tensors and gate networks. These models
+are deterministic and do not use per-row `train_coefs` or a GP posterior.
 `WeakLatentDynamics` supplies test-function machinery for weak residuals;
 concrete weak variants retain the corresponding ODE and coefficient structure.
 
 `compute_losses(Latent_States, t_Grid, step_in_round, params)` returns an
 `LD_Loss_Container`. Its `losses` keys must exactly match the configured LD loss
-weights, with scalar tensor values. Diagnostic metrics are detached scalars.
+weights, with scalar tensor values. Models detach scalar diagnostic metrics
+from the gradient computation.
 `step_in_round` counts completed updates in the current round, not global epochs.
 
 `RHS(Z, t_Grid, params, sample)` evaluates the highest derivative. It preserves

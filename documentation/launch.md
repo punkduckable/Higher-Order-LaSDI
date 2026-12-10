@@ -34,8 +34,10 @@ flux batch scripts/launch/launch.flux
 
 The scripts invoke `.venv/bin/python` directly. They do not install dependencies
 or run `uv sync`. The core import check stops the job if the Python workflow
-dependencies cannot load. The launch scripts check optional solver dependencies 
-when the system initializes the selected physics component.
+dependencies cannot load. This check imports `HLaSDI.Initialize`, which also
+imports available optional physics modules. If an installed PyMFEM cannot load
+its shared libraries, the check stops the job before training. The workflow
+also checks whether it can construct the physics component selected by the YAML.
 
 ## User settings
 
@@ -82,8 +84,8 @@ The numbered section dividers in each script follow this sequence:
 7. Convert the newest run metrics file into `Outputs/<run_ID>/tb_runs/`.
 8. Return the training failure status, or the analysis status if training passed.
 
-The script skips analysis after training failure. If the script can not find the
-output directory, the Python logs stay in the repository root. Scheduler logs stay 
+The script skips analysis after training failure. If the script cannot find the
+output directory, the Python logs stay in the repository root. Scheduler logs stay
 at their configured output locations.
 
 ## Interactive LC environment
@@ -94,10 +96,7 @@ Edit the module settings in `env_lc.sh`, then source it:
 source scripts/launch/env_lc.sh
 ```
 
-This script changes modules and activates the repository's `.venv` in the current 
-shell. It does not submit a job or build PyMFEM. Its module settings must match the 
-batch scripts. This versioned helper uses `.venv` and the batch templates' MVAPICH2
-settings. 
-
-If you used a local helper, check the build environment before switching to the 
-new helper.
+This script changes modules and activates the repository's `.venv` in the current
+shell. It does not submit a job or build PyMFEM. Its module settings must match the
+batch scripts. The helper selects `.venv` and the MVAPICH2 modules in the batch
+templates. Check these settings against your build environment before use.

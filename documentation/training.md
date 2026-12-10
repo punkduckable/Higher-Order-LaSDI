@@ -19,7 +19,7 @@ The example budgets are research runs, not short smoke tests.
 .venv/bin/python scripts/training/run_experiment.py --config examples/Explicit.yml
 ```
 
-`--config` is required. A relative configuration path is relative to the current
+Supply `--config`. A relative configuration path is relative to the current
 working directory. The script finds `src/` and writes outputs relative to the
 repository, even when you invoke it from another directory.
 
@@ -31,11 +31,11 @@ RunSample → Train → PickSample → RunSample → ... → Complete
 
 `RunSample` generates missing trajectories and initializes latent coefficients.
 `Train` runs a training round. `PickSample` selects the next parameter row.
-When candidates are exhausted, training can continue without adding a row.
-`trainer.max_iter` sets the total optimization budget; `n_iter` sets the number 
-of epochs per round; `max_greedy_iter` sets the maximum epoch at which we 
-run sampling. Above this epoch number, sampling is disabled (later rounds of
-training use the same training set).
+When no candidate remains, training can continue without adding a row.
+`trainer.max_iter` sets the total optimization budget. `n_iter` sets the number
+of epochs per round. After a round ends, the workflow permits sampling if its
+completed epoch count does not exceed `max_greedy_iter`. Later rounds use the
+same training set. The workflow stops at `max_iter` before another sampling step.
 
 ### Outputs
 
@@ -59,14 +59,12 @@ input to the analysis CLI. See [Configuration](configuration.md) for checkpoint
 eligibility rules.
 
 Direct execution writes logs to the console. [Launch scripts](launch.md) also
-archive Python logs and run evaluation and TensorBoard conversion. Existing
-outputs in legacy `results/`, `Figures/`, and `checkpoint/` directories are not
-moved by this reorganization.
+archive Python logs and run evaluation and TensorBoard conversion.
 
 ### Restart training
 
-HLaSDI can resume training from a saved artifact. To do this, in the 
-configuration used for the next run, set:
+HLaSDI can resume training from a saved artifact. In the configuration for the
+next run, set:
 
 ```yaml
 workflow:

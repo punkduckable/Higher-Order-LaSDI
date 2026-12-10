@@ -1,35 +1,37 @@
 # Higher-Order LaSDI
 
-Higher-Order Latent Space Dynamics Identification (HLaSDI) is a modular library
-for building, training, and evaluating reduced order models (ROMs) for 
-parameterized full-order simulations. 
+Higher-Order Latent Space Dynamics Identification (HLaSDI) provides components
+to build, train, and evaluate reduced-order models (ROMs) for parameterized
+full-order simulations. HLaSDI defines abstractions for the ROM workflow.
+Each abstraction specifies the interface for one component.
 
-HLaSDI consists of a set of abstractions, each representing a piece of the ROM 
-framework. A ROM in HLaSDI consists of two pieces: an Encoder/Decoder object, 
-which maps simulation to and from a small patent space, and a set of Latent 
-Dynamics, a parameterized family of Ordinary Differential Equations in the 
-latent space that predicts the time-evolution of encoded simulation data. 
+A ROM in HLaSDI has two components:
 
-HLaSDI builds ROMs to solve parameterized families of full-order models (often 
-PDEs), represented via a Physics object. The full order model has a set of 
-allowed parameter values that are organized in a ParameterSpace. It assumes
-the user begins with simulations for a subset of the values in that space, 
-and has the ability to dynamically generate new ones. 
+- An [`EncoderDecoder`](src/HLaSDI/EncoderDecoder/EncoderDecoder.py) maps
+  simulation data to and from a small latent space.
+- A [`LatentDynamics`](src/HLaSDI/LatentDynamics/LatentDynamics.py) object
+  defines ordinary differential equations (ODEs) in that space. These equations
+  predict the time evolution of the encoded simulation data.
 
-Trainers work iteratively: Beginning from an initial training set, they train 
-for a prescribed number of epochs before using an adaptive Sampler to identify 
-a testing parameter to add to the training set, before resuming training using 
-a new, larger training set. 
+A [`Physics`](src/HLaSDI/Physics/Physics.py) object supplies the parameterized, 
+full-order model (FOM) trajectories through a solver or stored data. A
+[`ParameterSpace`](src/HLaSDI/ParameterSpace/ParameterSpace.py) object defines
+the parameter values for testing and the initial training set.
 
-HLaSDI contains abstractions for every step of this process, as well as 
-supporting infrastructure to quickly solve ODEs, analyze scalar metrics 
-collected during training, and visualize the predictions made by trained ROMs. 
+A [`Trainer`](src/HLaSDI/Trainer/Trainer.py) trains the ROM for a specified
+number of epochs. A [`Sampler`](src/HLaSDI/Sample/Sampler.py) then selects a
+testing parameter to add to the training set. The physics object supplies its
+trajectory, and the trainer starts the next round with the larger training set.
+The workflow can also continue training without adding parameters.
+
+HLaSDI also provides [ODE solvers](src/HLaSDI/Utilities/),
+[scalar metric tools](documentation/utilities.md), and
+[evaluation and visualization tools](documentation/evaluation.md).
 
 The Python package is `HLaSDI`; its source is in [`src/HLaSDI/`](src/HLaSDI/).
 
-All HLaSDI code is thoroughly documented. If you can't find an answer within 
-these documents, check the source code; it should be fairly readable (both 
-for a Human and an Agent).
+Use the guides below for commands and configuration. Use the linked source
+files for class interfaces and implementation details.
 
 ## Start here
 
@@ -54,6 +56,6 @@ for a Human and an Agent).
 | Understand the library and use its Python interfaces | [Library structure](documentation/library_structure.md) |
 | Add subclasses and run tests | [Development and extension](documentation/extending.md) |
 
-Scripts are grouped by task under [`scripts/`](scripts/). Each script guide
-lists its inputs, outputs, and commands. Commands in these guides run from the
-repository root unless stated otherwise.
+The [`scripts/`](scripts/) directory groups scripts by task. Each script guide
+lists inputs, outputs, and commands. Run guide commands from the repository
+root unless the guide specifies another directory.

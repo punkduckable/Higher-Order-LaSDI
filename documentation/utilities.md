@@ -4,8 +4,8 @@
 
 ## `scripts/utilities/jsonl_to_tensorboard.py`
 
-Training writes metrics to JSON Lines (JSONL), not TensorBoard event files. 
-This utility converts a completed metrics file to TensorBoard scalar events. 
+Training writes metrics to JSON Lines (JSONL), not TensorBoard event files.
+This utility converts a completed metrics file to TensorBoard scalar events.
 It does not load the experiment artifact or rerun training.
 
 Install the `viz` extra before conversion. For a manually built PyMFEM environment,
@@ -65,6 +65,3 @@ grand total. Counts include blank lines, comments, and docstrings. They exclude
 notebooks, Markdown, YAML, and shell scripts. This is a source-size report,
 not a count of executable statements. It needs only the Python standard library
 and resolves paths from the script location, not the working directory.
-
-Both utilities moved from `scripts/` into `scripts/utilities/`. Update saved
-commands to use the new paths.

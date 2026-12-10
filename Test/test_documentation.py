@@ -11,6 +11,22 @@ PROJECT_DIR: Path = Path(__file__).resolve().parents[1]
 class DocumentationTests(unittest.TestCase):
     """Keep the documentation entry point and script paths valid."""
 
+    def test_overview_links_component_interfaces(self) -> None:
+        """Keep links to the six component interfaces in the README introduction."""
+
+        intro: str = (PROJECT_DIR / "README.md").read_text(encoding="utf-8").split("## Start here", 1)[0]
+        components: dict[str, str] = {
+            "EncoderDecoder": "EncoderDecoder/EncoderDecoder.py",
+            "LatentDynamics": "LatentDynamics/LatentDynamics.py",
+            "Physics": "Physics/Physics.py",
+            "ParameterSpace": "ParameterSpace/ParameterSpace.py",
+            "Trainer": "Trainer/Trainer.py",
+            "Sampler": "Sample/Sampler.py",
+        }
+        for component, source_path in components.items():
+            with self.subTest(component=component):
+                self.assertIn(f"[`{component}`](src/HLaSDI/{source_path})", intro)
+
     def test_local_links_exist(self) -> None:
         """Require each local Markdown link to point to an existing path."""
 
