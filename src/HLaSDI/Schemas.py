@@ -851,6 +851,23 @@ class TimedPhysicsSettings(ConfigBase):
     uniform_t_grid: bool
 
 
+class MFEMPhysicsSettings(TimedPhysicsSettings):
+    """Time-grid and uniform mesh-refinement settings for serial MFEM models."""
+
+    # Number of uniform refinements of the input mesh. Zero leaves it unchanged.
+    ref_levels: NonNegativeInt
+
+
+class PartitionedMFEMPhysicsSettings(TimedPhysicsSettings):
+    """Time-grid and mesh-refinement settings for partitioned MFEM models."""
+
+    # Number of uniform refinements before the mesh is partitioned among MPI ranks.
+    ser_ref_levels: NonNegativeInt
+
+    # Number of uniform refinements after partitioning. Zero skips this stage.
+    par_ref_levels: NonNegativeInt
+
+
 class BurgersSettings(TimedPhysicsSettings):
     """1D Burgers spatial/time settings."""
 
@@ -972,27 +989,27 @@ class ThermalPhysicsConfig(BasePhysicsConfig):
 
 class AdvectionPhysicsConfig(BasePhysicsConfig):
     type                : Literal["Advection"]
-    Advection           : TimedPhysicsSettings
+    Advection           : PartitionedMFEMPhysicsSettings
 
 
 class KleinGordonPhysicsConfig(BasePhysicsConfig):
     type                : Literal["KleinGordon"]
-    KleinGordon         : TimedPhysicsSettings
+    KleinGordon         : MFEMPhysicsSettings
 
 
 class NonlinearElasticityPhysicsConfig(BasePhysicsConfig):
     type                : Literal["NonlinearElasticity"]
-    NonlinearElasticity : TimedPhysicsSettings
+    NonlinearElasticity : PartitionedMFEMPhysicsSettings
 
 
 class TelegraphersPhysicsConfig(BasePhysicsConfig):
     type                : Literal["Telegraphers"]
-    Telegraphers        : TimedPhysicsSettings
+    Telegraphers        : MFEMPhysicsSettings
 
 
 class WaveEquationPhysicsConfig(BasePhysicsConfig):
     type                : Literal["WaveEquation"]
-    WaveEquation        : TimedPhysicsSettings
+    WaveEquation        : MFEMPhysicsSettings
 
 
 PhysicsConfig = Annotated[

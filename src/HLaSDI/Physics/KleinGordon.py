@@ -67,7 +67,9 @@ class KleinGordon(Physics):
         assert isinstance(config, KleinGordonPhysicsConfig), "config must be a KleinGordonPhysicsConfig, got %s" % str(type(config));
 
         # Run a short simulation to determine the frame shape and positions.
-        U, DtU, X, T                        = Simulate(t_Grid = numpy.linspace(0, 0, 2), VisIt = False);
+        U, DtU, X, T                        = Simulate( ref_levels  = config.KleinGordon.ref_levels,
+                                                        t_Grid      = numpy.linspace(0, 0, 2), 
+                                                        VisIt       = False);
 
         # Call the super class initializer.
         super().__init__(   config         = config,
@@ -188,6 +190,7 @@ class KleinGordon(Physics):
 
         # Solve the PDE using the external MFEM script.
         U, DtU, _, Times = Simulate(w                   = param[self.w_idx], 
+                                    ref_levels          = self.config.KleinGordon.ref_levels,
                                     m                   = param[self.m_idx], 
                                     k                   = self.k, 
                                     Positions           = self.X_Positions, 

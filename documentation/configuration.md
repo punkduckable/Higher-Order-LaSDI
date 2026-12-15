@@ -64,6 +64,47 @@ WaveEquation, KleinGordon, Telegraphers, and NonlinearElasticity. Check each
 file's actual `physics.type`: a file name does not define the component order.
 See [Installation](installation.md) for external data and solver requirements.
 
+### MFEM mesh refinement
+
+MFEM divides each mesh element into smaller elements during uniform refinement.
+In these two-dimensional examples, each round produces four times as many elements
+and reduces their characteristic size by about half. More refinement increases
+solver memory use and run time, but can also improve the accuracy of the final 
+solve. It does not change the number of observation positions or the shape of the 
+trajectories sent to the encoder.
+
+Set the refinement counts explicitly under `physics.<TypeName>`:
+
+| Physics model | Required refinement settings | Shipped values |
+| --- | --- | --- |
+| `Telegraphers` | `ref_levels` | 4 |
+| `KleinGordon` | `ref_levels` | 3 |
+| `WaveEquation` | `ref_levels` | 2 |
+| `Advection` | `ser_ref_levels`, `par_ref_levels` | 2, 1 |
+| `NonlinearElasticity` | `ser_ref_levels`, `par_ref_levels` | 2, 0 |
+
+`ref_levels` counts refinements of the input mesh. For partitioned models,
+`ser_ref_levels` counts rounds before the mesh is divided among MPI ranks, and
+`par_ref_levels` counts rounds after partitioning. Every count must be a
+nonnegative integer; zero skips that stage. The schemas provide no defaults.
+Both initialization and trajectory solves use these settings.
+
+For example, this section adds one round to the previous Telegrapher mesh:
+
+```yaml
+physics:
+  type: Telegraphers
+  Telegraphers:
+    ref_levels: 4
+    n_t: 501
+    t_max: 5.0
+    uniform_t_grid: false
+```
+
+Use a new run to generate trajectories on a finer mesh; changing these settings
+does not refine trajectories already stored in a checkpoint. For explicit time
+integrators, a finer mesh can require a smaller time step for stability.
+
 ## Parameter space and sampling
 
 Define each parameter and its possible testing values. HLaSDI forms the testing

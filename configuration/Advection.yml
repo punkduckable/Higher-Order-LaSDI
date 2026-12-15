@@ -104,6 +104,8 @@ latent_dynamics:
 physics:
   type:                     Advection
   Advection:
+    ser_ref_levels:         2           # Uniform refinements before MPI partitioning.
+    par_ref_levels:         1           # Uniform refinements after MPI partitioning.
     n_t:                    501
     t_max:                  5.0
     uniform_t_grid:         true

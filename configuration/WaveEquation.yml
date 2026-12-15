@@ -111,6 +111,7 @@ latent_dynamics:
 physics:
   type:                     WaveEquation
   WaveEquation:
+    ref_levels:             2           # Number of uniform mesh refinements.
     n_t:                    501
     t_max:                  5.0
     uniform_t_grid:         true

@@ -111,6 +111,8 @@ latent_dynamics:
 physics:
   type:                     NonlinearElasticity
   NonlinearElasticity:
+    ser_ref_levels:         2           # Uniform refinements before MPI partitioning.
+    par_ref_levels:         0           # Uniform refinements after MPI partitioning.
     n_t:                    501
     t_max:                  10.0
     uniform_t_grid:         false

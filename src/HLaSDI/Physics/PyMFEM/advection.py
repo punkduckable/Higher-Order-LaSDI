@@ -569,7 +569,9 @@ def Simulate(   meshfile_name       : str           = "periodic-hexagon.mesh",
         mesh.UniformRefinement();
         if mesh.NURBSext:
             mesh.SetCurvature(max(order, 1));
-        bb_min, bb_max = mesh.GetBoundingBox(max(order, 1));
+
+    # The domain bounds are needed even when serial refinement is disabled.
+    bb_min, bb_max = mesh.GetBoundingBox(max(order, 1));
     
 
     # Setup the parallel mesh and refine it.

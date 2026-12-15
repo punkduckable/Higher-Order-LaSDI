@@ -65,7 +65,10 @@ class NonlinearElasticity(Physics):
         # [2, num_positions] and X_Positions has shape [2, num_positions]. The issue is that we have 
         # to run a simulation to get num_positions. We run a simulation with a final time of zero; 
         # this prompts the code to generate the mesh and nodes, but not to solve for anything
-        D, V, X, T                          = Simulate(t_Grid = numpy.linspace(0, 0, 2), VisIt = False);     # D, V have shape (Nt, 2, num_positions)
+        D, V, X, T                          = Simulate(ser_ref_levels   = config.NonlinearElasticity.ser_ref_levels,
+                                                       par_ref_levels   = config.NonlinearElasticity.par_ref_levels,
+                                                       t_Grid           = numpy.linspace(0, 0, 2), 
+                                                       VisIt            = False);     # D, V have shape (Nt, 2, num_positions)
 
 
         # Call the super class initializer.
@@ -190,6 +193,8 @@ class NonlinearElasticity(Physics):
 
         # Solve the PDE!
         D, dD_dt, _, T  = Simulate( s                   = param[self.s_idx], 
+                                    ser_ref_levels      = self.config.NonlinearElasticity.ser_ref_levels,
+                                    par_ref_levels      = self.config.NonlinearElasticity.par_ref_levels,
                                     shear_modulus       = param[self.mu_idx], 
                                     Positions           = self.X_Positions, 
                                     t_Grid              = t_Grid, 

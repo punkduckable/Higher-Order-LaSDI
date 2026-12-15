@@ -71,7 +71,10 @@ class Advection(Physics):
         assert isinstance(config, AdvectionPhysicsConfig), "config must be a AdvectionPhysicsConfig, got %s" % str(type(config));
 
         # Run a short simulation to determine the frame shape and positions.
-        Sol, X, T, bb_min, bb_max           = Simulate(t_Grid = numpy.linspace(0, 0.01, 2), VisIt = False);
+        Sol, X, T, bb_min, bb_max           = Simulate( ser_ref_levels  = config.Advection.ser_ref_levels,
+                                                        par_ref_levels  = config.Advection.par_ref_levels,
+                                                        t_Grid          = numpy.linspace(0, 0.01, 2), 
+                                                        VisIt           = False);
         self.bb_min         : numpy.ndarray = numpy.copy(bb_min);
         self.bb_max         : numpy.ndarray = numpy.copy(bb_max);
 
@@ -184,6 +187,8 @@ class Advection(Physics):
 
         # Solve the PDE using the external MFEM script.
         Sol, _, Times, _, _ = Simulate( w                   = param[self.w_idx], 
+                                        ser_ref_levels      = self.config.Advection.ser_ref_levels,
+                                        par_ref_levels      = self.config.Advection.par_ref_levels,
                                         k                   = self.k, 
                                         g                   = param[self.g_idx], 
                                         Positions           = self.X_Positions, 

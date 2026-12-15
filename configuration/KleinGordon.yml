@@ -111,6 +111,7 @@ latent_dynamics:
 physics:
   type:                     KleinGordon
   KleinGordon:
+    ref_levels:             3           # Number of uniform mesh refinements.
     n_t:                    501
     t_max:                  5.0
     uniform_t_grid:         false
