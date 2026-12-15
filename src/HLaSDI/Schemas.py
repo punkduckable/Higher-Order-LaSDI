@@ -123,8 +123,18 @@ def _check_sequence_3tuple_param(value: Any, *, n_layers: int, field_name: str) 
 
 
 # -------------------------------------------------------------------------------------------------
-# Workflow schemas
+# Precision and workflow schemas
 # -------------------------------------------------------------------------------------------------
+
+
+class PrecisionConfig(ConfigBase):
+    """Explicit TensorFloat-32 (TF32) permissions for NVIDIA operations."""
+
+    # Permit TF32 in eligible CUDA float32 matrix products. Tensor dtypes do not change.
+    cuda_matmul_allow_tf32: bool = Field(strict = True)
+
+    # Permit TF32 in eligible cuDNN float32 convolutions. Tensor dtypes do not change.
+    cudnn_allow_tf32: bool = Field(strict = True)
 
 
 class WorkflowConfig(ConfigBase):
@@ -1336,6 +1346,9 @@ _EXPECTED_PHYSICS_PARAMETERS = {
 
 class ExperimentConfig(ConfigBase):
     """Complete experiment configuration."""
+
+    # Process-wide TF32 permissions, applied during training and analysis initialization.
+    precision: PrecisionConfig
 
     # The trainer we use to train the encoder/decoder parameters and LD coefficients.
     trainer: TrainerConfig

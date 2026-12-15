@@ -63,6 +63,8 @@ def test_initialize_dispatches_parameter_space_and_restores_directly(
         config_dict['parameter_space']['random'] = {'n_points' : 3, 'seed' : 7};
     config : ExperimentConfig = module.validate_experiment_config(config_dict);
 
+    precision : Mock = Mock();
+    monkeypatch.setattr(module, 'configure_tf32', precision);
     monkeypatch.setattr(module, 'Initialize_Physics', _InitializationComponent);
     monkeypatch.setattr(module, 'Initialize_Encoder_Decoder', _InitializationComponent);
     monkeypatch.setitem(module.encoder_decoder_load_dict, config.EncoderDecoder.type, _InitializationComponent);
@@ -83,6 +85,7 @@ def test_initialize_dispatches_parameter_space_and_restores_directly(
         monkeypatch.setattr(space_type, 'initial_train_space', selection);
 
     trainer, sampler, space, _, _, _ = module.Initialize_Trainer(config, restart_dict, make_restart_checkpoint = False);
+    precision.assert_called_once_with(config.precision);
     assert isinstance(space, space_type);
     assert trainer.args[3] is space;
     if sampler_name == 'Random':

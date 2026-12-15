@@ -4,8 +4,9 @@
 
 ## Start with an example
 
-Every configuration file requires seven sections:
+Every configuration file requires eight sections:
 
+- `precision`: Sets NVIDIA TF32 permissions for float32 matrix products and convolutions.
 - `trainer`: Sets the optimization budget, round length, and trainer loss weights.
 - `workflow`: Selects a new run or a restart from a saved experiment.
 - `sampler`: Selects new training parameters after each training round.
@@ -36,6 +37,41 @@ EncoderDecoder:
 ```
 
 These snippets are **sections**, not complete experiment configurations.
+
+## Precision settings
+
+Supply both boolean fields in a top-level `precision` section. There are no
+defaults. All shipped examples disable TF32:
+
+```yaml
+precision:
+  cuda_matmul_allow_tf32: false
+  cudnn_allow_tf32: false
+```
+
+`cuda_matmul_allow_tf32` permits TensorFloat-32 (TF32) arithmetic in eligible
+NVIDIA CUDA float32 matrix products, including neural-network linear layers.
+`cudnn_allow_tf32` permits TF32 in eligible cuDNN float32 convolutions. TF32
+reduces multiplication input precision and uses float32 accumulation. Tensor
+storage remains float32; these settings do not enable BF16 or FP16 autocast.
+Set both fields to `false` when full FP32 arithmetic is required for these
+operations. Enabling TF32 can change losses, gradients, and long-horizon rollout
+errors.
+
+The shared experiment initializer applies these process-wide flags before model
+execution for new training runs, restarts, and saved-artifact analysis. Analysis
+uses the saved experiment's precision section. The flags affect eligible CUDA
+operations only; CPU execution does not use TF32. Multiple experiments in one
+process share the flags, so the most recent initialization determines them.
+Do not also set `torch.set_float32_matmul_precision`: it overlaps with the CUDA
+matrix-product flag. Startup logs report the backend flags and the corresponding
+float32 matrix-product precision setting. These logs do not prove which kernels run.
+External `NVIDIA_TF32_OVERRIDE` and `TORCH_ALLOW_TF32_CUBLAS_OVERRIDE` settings can
+override the requested behavior; initialization warns when either is present.
+
+On AMD ROCm, CPU-only, and MPS builds, these NVIDIA controls are not applicable.
+Initialization leaves backend flags unchanged and logs this status. If either
+field is `true`, it also logs a warning. 
 
 ## Choose compatible components
 

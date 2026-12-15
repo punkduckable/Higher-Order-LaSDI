@@ -1,3 +1,7 @@
+precision:
+  cuda_matmul_allow_tf32:    false
+  cudnn_allow_tf32:          false
+
 trainer:
   type:                   "Second_Order_Rollout"
 

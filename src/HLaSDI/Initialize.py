@@ -35,6 +35,7 @@ except ModuleNotFoundError as exc:
 
 from    HLaSDI.Sample                       import  Sampler, FOM_Rollout, FOM_Variance, ROM_Discrepancy, Random;
 from    HLaSDI.Schemas                      import  ExperimentConfig, validate_experiment_config;
+from    HLaSDI.Utilities.Precision          import  configure_tf32;
 
 # Set up logger.
 LOGGER  : logging.Logger    = logging.getLogger(__name__);
@@ -169,6 +170,9 @@ def Initialize_Trainer(
     if isinstance(config, dict):
         config = validate_experiment_config(config);
     assert isinstance(config, ExperimentConfig), "config must be an ExperimentConfig, got %s" % str(type(config));
+
+    # Apply the same process-wide precision permissions for new runs, restarts, and analysis.
+    configure_tf32(config.precision);
 
     # Set up a ParameterSpace object. This will keep track of all parameter combinations we want
     # to try during testing and training. We load the set of possible parameters and their possible

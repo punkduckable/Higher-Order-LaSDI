@@ -10,7 +10,7 @@ from pydantic import ValidationError
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.append(SRC)
 
-from HLaSDI.Schemas import WeakSOMELatentDynamicsConfig, validate_experiment_config
+from HLaSDI.Schemas import ExperimentConfig, WeakSOMELatentDynamicsConfig, validate_experiment_config
 
 
 CONFIGURATION_DIR: Path = Path(__file__).resolve().parent.parent / "configuration"
@@ -32,6 +32,42 @@ def test_all_configs_validate() -> None:
         assert validated.trainer.type
         assert validated.latent_dynamics.type
         assert validated.physics.type
+        assert validated.precision.cuda_matmul_allow_tf32 is False
+        assert validated.precision.cudnn_allow_tf32 is False
+
+
+@pytest.mark.parametrize("field", ["precision", "cuda_matmul_allow_tf32", "cudnn_allow_tf32"])
+def test_schema_requires_explicit_precision(field: str) -> None:
+    """Require the section and both flags rather than using backend defaults."""
+
+    config: dict = _load_example("Explicit.yml")
+    if field == "precision":
+        del config[field]
+    else:
+        del config["precision"][field]
+    with pytest.raises(ValidationError, match="Field required"):
+        validate_experiment_config(config)
+
+
+def test_precision_round_trip_preserves_both_controls() -> None:
+    """Saved experiment configs retain precision choices for restart and analysis."""
+
+    config: dict = _load_example("Explicit.yml")
+    config["precision"] = {"cuda_matmul_allow_tf32": True, "cudnn_allow_tf32": False}
+    validated: ExperimentConfig = validate_experiment_config(config)
+    saved: dict = validated.to_runtime_dict()
+
+    assert saved["precision"] == config["precision"]
+    assert validate_experiment_config(saved).precision == validated.precision
+
+
+def test_schema_rejects_misspelled_precision_control() -> None:
+    """Reject misspelled TF32 controls rather than silently ignoring them."""
+
+    config: dict = _load_example("Explicit.yml")
+    config["precision"]["cudnn_allow_tf3"] = False
+    with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
+        validate_experiment_config(config)
 
 
 def test_telegraphers_profile_config_captures_mature_rollout_in_short_run():

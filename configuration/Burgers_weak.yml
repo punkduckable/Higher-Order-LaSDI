@@ -23,6 +23,10 @@
 # smooth rollouts, so predictions are compared against clean test data at evaluation time.
 # ==================================================================================================
 
+precision:
+  cuda_matmul_allow_tf32:    false
+  cudnn_allow_tf32:          false
+
 trainer:
   type:                   "Second_Order_Weak"
 
