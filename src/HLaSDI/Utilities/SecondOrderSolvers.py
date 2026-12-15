@@ -473,21 +473,25 @@ _RK4_AFFINE_CHUNK_SIZE : int = 8;
 
 
 def _rk4_affine_chunk(
-        yn                 : torch.Tensor,  # [B, d, 1]
-        vn                 : torch.Tensor,  # [B, d, 1]
+        yv_n                : torch.Tensor,  # [B, 2d]
         KC_chunk           : torch.Tensor,  # [8, 3, B, d, 2d]
         b_chunk            : torch.Tensor,  # [8, 3, B, d]
         step_factors_chunk : torch.Tensor,  # [8, 6, padded B]
-        ) -> tuple[torch.Tensor, torch.Tensor]:
-    r"""Advance eight affine RK4 intervals, retaining every intermediate state.
+        ) -> torch.Tensor:
+    r"""Advance a fixed-size chunk of affine RK4 intervals and retain each solved state.
 
     Note: We deliberately use elementwise products and reductions for the packed affine stages. 
     This lets the compiler fuse small matvecs and their gradients with stage arithmetic.
+
+    The batch contains B states, each with d displacement and d velocity coordinates.
+    Each input state stores displacement first and velocity second. Return every
+    solved state in the same order, with shape [N, B, 2d], where N is the number
+    of supplied intervals. Both fields retain gradients across chunk boundaries.
     """
 
-    # Initialize lists to hold the D, V computed at each step in this chunk.
-    D_list : list[torch.Tensor] = [];
-    V_list : list[torch.Tensor] = [];
+    # Keep one packed state for each solved frame.
+    d       : int                = yv_n.shape[1] // 2;
+    yv_list : list[torch.Tensor] = [];
 
     # Loop through the steps in this chunk.
     for KC_n, b_n, step_factors_n in zip(
@@ -495,10 +499,11 @@ def _rk4_affine_chunk(
         # KC_n.shape = [3, B, d, 2d], and b_n.shape = [3, B, d]. The leading axis specifies
         # the stage. Unbinding along this axis gives us the KC and b coefficients for the
         # start, mid, and end stages.
-        KC_start, KC_mid, KC_end    = KC_n.unbind(dim = 0);                 # [B, d, 1]
-        b_start, b_mid, b_end       = b_n.unbind(dim = 0);                  # [B, d, 1]
+        KC_start, KC_mid, KC_end    = KC_n.unbind(dim = 0);                 # [B, d, 2d]
+        b_start, b_mid, b_end       = b_n.unbind(dim = 0);                  # [B, d]
 
-        # Keep states and accelerations as column vectors for the RK4 updates.
+        # View the packed state as column vectors for the existing RK4 equations.
+        yn, vn = yv_n.unsqueeze(-1).split((d, d), dim = 1);              # [B, d, 1]
         # Each factor row has a 16-byte-aligned start; select the active batch entries.
         h, h_half, h_squared_quarter, h_squared_half, h_squared_sixth, h_sixth = (
             step_factors_n[:, :yn.shape[0], None, None].unbind(dim = 0));
@@ -508,8 +513,7 @@ def _rk4_affine_chunk(
         # The "start" stage coefficients hold K(t_n), C(t_n), and b(t_n).
         # Broadcast [B, 2d] states across matrix rows and reduce the input axis.
         # This avoids an external matrix-product call at each stage.
-        state1 : torch.Tensor = torch.cat((yn, vn), dim = 1).squeeze(-1);   # [B, 2d]
-        l1 : torch.Tensor = ((KC_start * state1.unsqueeze(1)).sum(dim = -1, keepdim = True)
+        l1 : torch.Tensor = ((KC_start * yv_n.unsqueeze(1)).sum(dim = -1, keepdim = True)
                              + b_start.unsqueeze(-1));
 
         # Stage 2:
@@ -543,12 +547,12 @@ def _rk4_affine_chunk(
         yn = yn + h * vn + h_squared_sixth * (l1 + l2 + l3);    # [B, d, 1]
         vn = vn + h_sixth * (l1 + 2 * l2 + 2 * l3 + l4);        # [B, d, 1]
 
-        # Append the solved displacement, velocity from the end of this step to the lists.
-        D_list.append(yn);
-        V_list.append(vn);
+        # Retain the packed layout for the next step and the next chunk.
+        yv_n = torch.cat((yn, vn), dim = 1).squeeze(-1);                 # [B, 2d]
+        yv_list.append(yv_n);
 
     # All done :)
-    return torch.stack(D_list, dim=0), torch.stack(V_list, dim=0);
+    return torch.stack(yv_list);
 
 
 # Compile a fixed-size chunk rather than specializing the full rollout by its
@@ -615,6 +619,7 @@ def RK4_affine_batched(
         Displacement and velocity trajectories, including frozen padded frames. Specifically,
         D[j, i, :] gives the solved displacement at the j'th time step for the i'th batch item.
         Both retain gradients through the initial states and coefficients.
+        When T > 1, both are views of one packed trajectory and need not be contiguous.
     """
 
     # Checks.
@@ -679,16 +684,14 @@ def RK4_affine_batched(
 
     # Use the compiled chunk method on CUDA and the same method eagerly on CPU.
     solve_chunk : Callable[
-        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
-        tuple[torch.Tensor, torch.Tensor]
+        [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+        torch.Tensor
     ] = _compiled_rk4_affine_chunk if y0.is_cuda else _rk4_affine_chunk;
 
-    # Initialize lists to hold the displacement, velocity solutions (grouped by chunk).
-    # Add a column axis to each initial state for the three-dimensional batched matmuls.
-    yn          : torch.Tensor          = y0.unsqueeze(-1);                 # [B, d, 1]
-    vn          : torch.Tensor          = Dy0.unsqueeze(-1);                # [B, d, 1]
-    D_chunks    : list[torch.Tensor]    = [yn.unsqueeze(0)];
-    V_chunks    : list[torch.Tensor]    = [vn.unsqueeze(0)];
+    # Pack the IC once. Each chunk accepts and returns displacement followed by
+    # velocity, so its final frame can enter the next chunk without another copy.
+    yv_n        : torch.Tensor       = torch.cat((y0, Dy0), dim = -1);      # [B, 2d]
+    yv_chunks   : list[torch.Tensor] = [yv_n.unsqueeze(0)];
 
     # Loop through chunks of RK4 steps.
     # Every invocation has the same eight-step shape, regardless of rollout duration.
@@ -711,21 +714,18 @@ def RK4_affine_batched(
             factors_chunk   = torch.cat((factors_chunk, factors_chunk.new_zeros((n_padding, 6, step_factors.shape[2]))), dim=0);
 
         # Run one chunk of RK4 steps.
-        #   D_chunk, V_chunk have shape [_RK4_AFFINE_CHUNK_SIZE, B, d, 1]
-        D_chunk, V_chunk = solve_chunk(yn, vn, KC_chunk, b_chunk, factors_chunk);
+        #   yv_chunk has shape [_RK4_AFFINE_CHUNK_SIZE, B, 2d].
+        yv_chunk : torch.Tensor = solve_chunk(yv_n, KC_chunk, b_chunk, factors_chunk);
 
         # Package the results.
-        D_chunks.append(D_chunk);
-        V_chunks.append(V_chunk);
+        yv_chunks.append(yv_chunk);
 
-        # Carry the final displacement and velocity into the next chunk.
-        yn = D_chunk[-1];
-        vn = V_chunk[-1];
+        # Carry a view of the final packed frame into the next chunk.
+        yv_n = yv_chunk[-1];
 
-    # Discard the extra frames from final-chunk padding and remove the column axis; this also 
-    # discards any extra frames resulting from zero-padding the final chunk. 
-    D : torch.Tensor = torch.cat(D_chunks, dim=0)[:n_steps + 1].squeeze(-1);        # [T, B, d]
-    V : torch.Tensor = torch.cat(V_chunks, dim=0)[:n_steps + 1].squeeze(-1);        # [T, B, d]
+    # Discard final-chunk padding before exposing the two public trajectory views.
+    yv : torch.Tensor = torch.cat(yv_chunks, dim = 0)[:n_steps + 1];    # [T, B, 2d]
+    D, V = yv.split((d, d), dim = -1);                                  # [T, B, d]
 
     # All done :)
     return D, V;

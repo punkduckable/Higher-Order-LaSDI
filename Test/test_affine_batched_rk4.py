@@ -198,15 +198,16 @@ def test_affine_rk4_chunk_uses_reductions_without_matrix_products() -> None:
     KC_chunk = packed_matrix.expand(n_steps, 3, -1, -1, -1).clone().requires_grad_()
     b_chunk = bias.expand(n_steps, 3, -1, -1).clone().requires_grad_()
     factors_chunk = step_factors.expand(n_steps, -1, -1)
+    state: torch.Tensor = torch.cat((y, v), dim=1).squeeze(-1)
 
     with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as profile:
-        D, V = second_order_solvers._rk4_affine_chunk(y, v, KC_chunk, b_chunk, factors_chunk)
-        torch.autograd.grad(D.square().sum() + V.square().sum(), (y, v, KC_chunk, b_chunk))
+        states = second_order_solvers._rk4_affine_chunk(state, KC_chunk, b_chunk, factors_chunk)
+        torch.autograd.grad(states.square().sum(), (y, v, KC_chunk, b_chunk))
 
     operator_names: set[str] = {event.key for event in profile.key_averages()}
     assert not operator_names.intersection({"aten::baddbmm", "aten::bmm", "aten::mm", "aten::matmul"})
     assert {"aten::mul", "aten::sum"}.issubset(operator_names)
-    assert D.shape == V.shape == (n_steps, batch_size, state_size, 1)
+    assert states.shape == (n_steps, batch_size, 2 * state_size)
 
 
 @pytest.mark.parametrize("batch_size, state_size, dtype", [
@@ -235,7 +236,9 @@ def test_affine_rk4_chunk_matches_classical_rk4_and_gradients(
         factors = torch.stack((h, h / 2, h.square() / 4, h.square() / 2,
                                h.square() / 6, h / 6), dim=1)
         if use_chunk:
-            D, V = second_order_solvers._rk4_affine_chunk(y0, v0, KC, b, factors)
+            state: torch.Tensor = torch.cat((y0, v0), dim=1).squeeze(-1)
+            states: torch.Tensor = second_order_solvers._rk4_affine_chunk(state, KC, b, factors)
+            D, V = (part.unsqueeze(-1) for part in states.split((state_size, state_size), dim=-1))
         else:
             D_list: list[torch.Tensor] = []
             V_list: list[torch.Tensor] = []
@@ -328,8 +331,8 @@ def test_affine_batched_rk4_chunk_factors_are_aligned(
     original_chunk = second_order_solvers._rk4_affine_chunk
     checked_chunks = 0
 
-    def check_chunk(y: torch.Tensor, v: torch.Tensor, KC: torch.Tensor,
-                    b: torch.Tensor, factors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def check_chunk(state: torch.Tensor, KC: torch.Tensor,
+                    b: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
         """Inspect the packed factors before running the eager RK4 chunk."""
         nonlocal checked_chunks
         padded_size = batch_size + (-batch_size) % 4
@@ -346,7 +349,7 @@ def test_affine_batched_rk4_chunk_factors_are_aligned(
                 assert torch.count_nonzero(actual[batch_size:]) == 0
         assert torch.count_nonzero(factors[n_steps:]) == 0
         checked_chunks += 1
-        return original_chunk(y, v, KC, b, factors)
+        return original_chunk(state, KC, b, factors)
 
     monkeypatch.setattr(second_order_solvers, "_rk4_affine_chunk", check_chunk)
     RK4_affine_batched(initial, initial, grid, lengths, coefficients, coefficients, biases)
@@ -361,8 +364,8 @@ def test_affine_batched_rk4_stage_strides_do_not_depend_on_duration(
     original_chunk = second_order_solvers._rk4_affine_chunk
     checked_chunks = 0
 
-    def check_chunk(y: torch.Tensor, v: torch.Tensor, KC: torch.Tensor,
-                    b: torch.Tensor, factors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def check_chunk(state: torch.Tensor, KC: torch.Tensor,
+                    b: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
         """Check all coefficient-stage views before evaluating the eager chunk."""
         nonlocal checked_chunks
         for KC_n, b_n in zip(KC.unbind(dim=0), b.unbind(dim=0)):
@@ -373,7 +376,7 @@ def test_affine_batched_rk4_stage_strides_do_not_depend_on_duration(
                 assert bias.is_contiguous()
                 assert bias.stride() == (state_size, 1)
         checked_chunks += 1
-        return original_chunk(y, v, KC, b, factors)
+        return original_chunk(state, KC, b, factors)
 
     monkeypatch.setattr(second_order_solvers, "_rk4_affine_chunk", check_chunk)
     for n_steps in (2, 8, 11):
@@ -394,13 +397,12 @@ def test_affine_batched_rk4_backward_chunk_strides_do_not_depend_on_duration(
     original_chunk = second_order_solvers._rk4_affine_chunk
     observed_strides: list[tuple[int, ...]] = []
 
-    def check_chunk(y: torch.Tensor, v: torch.Tensor, KC: torch.Tensor,
-                    b: torch.Tensor, factors: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def check_chunk(state: torch.Tensor, KC: torch.Tensor,
+                    b: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
         """Record the gradient layouts received by each eager chunk output."""
-        D, V = original_chunk(y, v, KC, b, factors)
-        D.register_hook(lambda grad: observed_strides.append(grad.stride()))
-        V.register_hook(lambda grad: observed_strides.append(grad.stride()))
-        return D, V
+        states: torch.Tensor = original_chunk(state, KC, b, factors)
+        states.register_hook(lambda grad: observed_strides.append(grad.stride()))
+        return states
 
     monkeypatch.setattr(second_order_solvers, "_rk4_affine_chunk", check_chunk)
     for n_steps in (2, 8, 11):
@@ -415,8 +417,59 @@ def test_affine_batched_rk4_backward_chunk_strides_do_not_depend_on_duration(
                    for i, length in enumerate(lengths.tolist())]
         torch.cat(windows, dim=0).square().sum().backward()
 
-    assert len(observed_strides) == 8
-    assert set(observed_strides) == {(batch_size * state_size, state_size, 1, 1)}
+    assert len(observed_strides) == 4
+    assert set(observed_strides) == {(batch_size * 2 * state_size, 2 * state_size, 1)}
+
+
+@pytest.mark.parametrize("batch_size", [3, 4, 16])
+def test_affine_batched_rk4_carries_packed_state_without_boundary_copies(
+        batch_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each chunk consumes the previous packed final frame without another copy."""
+    torch.manual_seed(27)
+    state_size: int = 20
+    n_steps: int = 2 * second_order_solvers._RK4_AFFINE_CHUNK_SIZE + 3
+    grid: torch.Tensor = (0.02 * torch.arange(n_steps + 1))[:, None].expand(-1, batch_size)
+    lengths: torch.Tensor = torch.full((batch_size,), n_steps + 1, dtype=torch.long)
+    y0: torch.Tensor = torch.randn(batch_size, state_size, requires_grad=True)
+    v0: torch.Tensor = torch.randn(batch_size, state_size, requires_grad=True)
+    matrices: torch.Tensor = torch.zeros(n_steps, 3, batch_size, state_size, state_size)
+    biases: torch.Tensor = torch.zeros(n_steps, 3, batch_size, state_size)
+    original_chunk = second_order_solvers._rk4_affine_chunk
+    previous_states: torch.Tensor | None = None
+    checked_chunks: int = 0
+
+    def check_chunk(state: torch.Tensor, KC: torch.Tensor,
+                    b: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+        """Check the packed layout and shared storage at each chunk boundary."""
+        nonlocal previous_states, checked_chunks
+        assert state.shape == (batch_size, 2 * state_size)
+        assert state.stride() == (2 * state_size, 1)
+        assert state.requires_grad
+        if previous_states is None:
+            torch.testing.assert_close(state, torch.cat((y0, v0), dim=-1), rtol=0, atol=0)
+        else:
+            assert state.data_ptr() == previous_states[-1].data_ptr()
+            torch.testing.assert_close(state, previous_states[-1], rtol=0, atol=0)
+        previous_states = original_chunk(state, KC, b, factors)
+        assert previous_states.shape == (second_order_solvers._RK4_AFFINE_CHUNK_SIZE,
+                                         batch_size, 2 * state_size)
+        assert previous_states.is_contiguous()
+        checked_chunks += 1
+        return previous_states
+
+    monkeypatch.setattr(second_order_solvers, "_rk4_affine_chunk", check_chunk)
+    D, V = RK4_affine_batched(y0, v0, grid, lengths, matrices, matrices, biases)
+    assert checked_chunks == 3
+    assert D.shape == V.shape == (n_steps + 1, batch_size, state_size)
+    assert D.stride() == V.stride() == (batch_size * 2 * state_size, 2 * state_size, 1)
+    torch.testing.assert_close(D, y0[None, :, :] + grid[:, :, None] * v0[None, :, :],
+                               rtol=2.0e-5, atol=2.0e-6)
+    torch.testing.assert_close(V, v0[None, :, :].expand_as(V), rtol=0, atol=0)
+    gradients: tuple[torch.Tensor, ...] = torch.autograd.grad(D.square().sum() + V.square().sum(), (y0, v0))
+    expected_grad_y: torch.Tensor = 2 * D.detach().sum(dim=0)
+    expected_grad_v: torch.Tensor = 2 * (grid[:, :, None] * D.detach() + V.detach()).sum(dim=0)
+    torch.testing.assert_close(gradients[0], expected_grad_y, rtol=2.0e-5, atol=2.0e-6)
+    torch.testing.assert_close(gradients[1], expected_grad_v, rtol=2.0e-5, atol=2.0e-6)
 
 
 def test_affine_batched_rk4_rejects_noncontiguous_coefficients() -> None:
