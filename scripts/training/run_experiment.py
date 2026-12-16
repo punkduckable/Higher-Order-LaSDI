@@ -201,10 +201,9 @@ def step(trainer        : Trainer,
         trainer.train();
 
 
-        # Next, check if the restart_iter falls below the "max_greedy_iter". The later is the last
-        # iteration at which we want to run greedy sampling. If the restart_iter is below the 
-        # max_greedy_iter, then we should pick a new sample (perform greedy sampling). Otherwise, 
-        # if training has finished, then 
+        # Sampling is allowed at round boundaries up to and including max_greedy_iter.
+        # A round that would end after that cutoff continues to max_iter instead. The check
+        # at the start of step stops the workflow before sampling once max_iter is reached.
         if (trainer.restart_iter <= trainer.max_greedy_iter):
             next_step = NextStep.PickSample;
         else:

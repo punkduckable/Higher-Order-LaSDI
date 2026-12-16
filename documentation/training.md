@@ -32,10 +32,21 @@ RunSample → Train → PickSample → RunSample → ... → Complete
 `RunSample` generates missing trajectories and initializes latent coefficients.
 `Train` runs a training round. `PickSample` selects the next parameter row.
 When no candidate remains, training can continue without adding a row.
-`trainer.max_iter` sets the total optimization budget. `n_iter` sets the number
-of epochs per round. After a round ends, the workflow permits sampling if its
-completed epoch count does not exceed `max_greedy_iter`. Later rounds use the
-same training set. The workflow stops at `max_iter` before another sampling step.
+`trainer.max_iter` sets the total optimization budget. `n_iter` sets the normal
+round length during greedy sampling. Sampling is allowed after a round whose
+completed epoch count is at or below `max_greedy_iter`. If a regular round 
+would end after `max_greedy_iter`, that round continues to `max_iter` instead;
+It uses the same training set and does not restart the optimizer, learning-rate 
+warmup, or rollout curricula at the cutoff. 
+
+For example, with `n_iter: 1000`, `max_greedy_iter: 2500`, and `max_iter: 6000`,
+sampling can occur after epochs 1000 and 2000. The third round runs from epoch 
+2000 to 6000. If `max_gtreedy_iter` was instead 3000, the third round would 
+end at epoch 3000, initiate another round of greedy sampling, and a forth 
+round would then run from epoch 3000 to 6000. 
+
+Training-data noise is drawn once per round. If candidates run out before the 
+cutoff, normal rounds still continue until the extension rule applies.
 
 ### Outputs
 

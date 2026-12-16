@@ -199,13 +199,19 @@ Fixing those seeds alone does not make neural training deterministic.
 
 | Common field | Purpose |
 | --- | --- |
-| `n_iter` | Optimization steps per round |
+| `n_iter` | Normal round length during greedy sampling; the final round can be longer |
 | `max_iter` | Total optimization budget |
-| `max_greedy_iter` | Limit for the adaptive sampling phase |
+| `max_greedy_iter` | Inclusive global sampling limit; a round that would end after it continues to `max_iter` |
 | `device` | Explicit PyTorch device, such as `cpu` or `cuda:0` |
 | `normalize` | Normalize trajectories with training-data statistics |
 | `noise_ratio` | Gaussian training noise scale relative to signal RMS |
 | `profiler_epoch` | Selected profiling epoch, or `null` |
+
+Sampling occurs only at round boundaries and only before `max_iter`. A boundary
+equal to `max_greedy_iter` permits one last sample. The next round runs to
+`max_iter` without intermediate optimizer, warmup, or rollout-curriculum resets.
+The cutoff does not need to be a multiple of `n_iter`; it does not create a new
+sampling boundary. See [Training scripts](training.md) for an example.
 
 Trainer-specific settings live under `trainer.<TypeName>`. They include `lr`,
 `gradient_clip`, `warmup_epochs`, rollout curricula, `n_rollouts`, and loss
@@ -273,6 +279,10 @@ per-parameter Gaussian process interpolation. Both models support optional
 coefficient masking. With masking enabled, `first_mask_step` and
 `mask_update_freq` count completed optimizer updates **within the current round**.
 The schedule resets each round; existing masks remain.
+In the extended final round, the counter continues past `n_iter` without a
+reset. Mask updates therefore continue at their configured frequency.
+A `first_mask_step` at or above `n_iter` can be reached in the final round even
+if no normal round reached it.
 
 CABLE uses `n_active` as a soft target for the number of experts that carry
 most gate weight. SOME uses separate `n_active_D` and `n_active_V` targets.

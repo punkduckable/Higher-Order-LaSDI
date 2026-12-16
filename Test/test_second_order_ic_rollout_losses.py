@@ -4,6 +4,7 @@ import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy
 import pytest
@@ -345,10 +346,12 @@ def _skip_checkpoint(self: Second_Order_Rollout, encoder_decoder: _Autoencoder, 
 
 @pytest.mark.parametrize("trainer_type", [Second_Order_Rollout, Second_Order_Weak])
 @pytest.mark.parametrize("initial_proportion, weight", [(0.4, 1.0), (-0.4, 1.0), (0.4, 0.0)])
+@pytest.mark.parametrize("extended_round", [False, True])
 def test_Iterate_calls_shared_IC_losses_only_when_active(
         trainer_type: type[Second_Order_Rollout], initial_proportion: float, weight: float,
+        extended_round: bool,
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Run both epoch loops through activation and curriculum changes without setup state."""
+    """Run both epoch loops, including extended rounds, through activation and curriculum changes."""
     trainer: Second_Order_Rollout = _trainer(trainer_type, "MSE", False, "cpu")
     targets, grids = _training_data(trainer, "cpu")
     trainer.U_Train = [[target.detach() for target in pair] for pair in targets]
@@ -376,7 +379,17 @@ def test_Iterate_calls_shared_IC_losses_only_when_active(
     monkeypatch.setattr(Second_Order_Rollout, "_Save_Checkpoint", _skip_checkpoint)
 
     # Use a nonzero global start to check that the curriculum resets within each round.
-    trainer.Iterate(start_iter=1, end_iter=6)
+    if extended_round:
+        trainer.restart_iter = 1
+        trainer.n_iter = 2
+        trainer.max_greedy_iter = 2
+        trainer.config = SimpleNamespace(profiler_epoch=None)
+        trainer.Load_Checkpoint = Mock(return_value=(trainer.encoder_decoder, 1))
+        trainer.train()
+        assert trainer.restart_iter == 6
+        trainer.Load_Checkpoint.assert_called_once_with()
+    else:
+        trainer.Iterate(start_iter=1, end_iter=6)
     expected_lengths: list[int] = []
     for epoch in range(5):
         proportion: float = min(0.8, initial_proportion + 0.4 * epoch)

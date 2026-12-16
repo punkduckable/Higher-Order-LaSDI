@@ -95,11 +95,13 @@ class Trainer:
         Number of state/derivative components expected by the physics, encoder/decoder, trainer,
         and latent dynamics.  The base initializer checks that these all agree.
     n_iter : int
-        Maximum number of optimizer iterations performed in one training round.
+        Number of optimizer iterations in a normal greedy-sampling round.
     max_iter : int
         Global iteration limit for training.
     max_greedy_iter : int
-        Global iteration limit for greedy sampling rounds.
+        Inclusive global iteration limit for greedy sampling at round boundaries. If a normal
+        round would end after this limit, that round continues to `max_iter` without new samples
+        or curriculum resets.
     normalization_enabled : bool
         Whether generated FOM trajectories are normalized before training.
     config : dict
@@ -164,12 +166,13 @@ class Trainer:
     # number of IC's in the FOM solution.
     n_IC  : int;
 
-    # Number of iterations per round of training
+    # Number of iterations in a normal greedy-sampling round.
     n_iter : int;
+
     # We stop training if restart_iter goes above this number.
     max_iter : int;
 
-    # We stop performing greedy sampling if restart_iter goes above this number.
+    # Inclusive greedy-sampling limit. A round that would end after it continues to max_iter.
     max_greedy_iter : int;
 
     # If true, the Sampler will normalize the training data before storing it in this
@@ -310,7 +313,7 @@ class Trainer:
         # Fetch trainer class information.
         self.n_iter                 : int   = trainer_config.n_iter;             # Number of iterations for one train and greedy sampling
         self.max_iter               : int   = trainer_config.max_iter;           # We stop training if restart_iter goes above this number.
-        self.max_greedy_iter        : int   = trainer_config.max_greedy_iter;    # We stop performing greedy sampling if restart_iter goes above this number.
+        self.max_greedy_iter        : int   = trainer_config.max_greedy_iter;    # Inclusive greedy-sampling limit; the final round continues to max_iter.
         device                      : str   = trainer_config.device;  # The device we want to map the trainer and its attributes to (and where we will perform training).
         self.noise_ratio            : float = float(trainer_config.noise_ratio);
         assert self.noise_ratio >= 0.0, "trainer.noise_ratio must be non-negative";
@@ -1146,9 +1149,12 @@ class Trainer:
         Runs one round of training and restores the in-memory state to the best checkpoint
         produced during that round.
 
-        This method is "round-based": each call advances the global iteration counter
-        `restart_iter` by at most `n_iter` (and never beyond `max_iter`). The concrete training
-        behavior is implemented by the subclass `Iterate(...)` method.
+        A normal round ends at `min(restart_iter + n_iter, max_iter)`. If this endpoint exceeds
+        the inclusive greedy-sampling limit `max_greedy_iter`, the round instead continues to
+        `max_iter`. An endpoint equal to the limit still permits sampling if training is not
+        complete. The subclass `Iterate(...)` method runs the whole round in one call, so the
+        final round does not reset its optimizer, warmup, or rollout curricula at the cutoff.
+        Training-data noise is applied once at the start of each round, including the final one.
 
         Important semantic: at the end of the round, the EncoderDecoder and latent-dynamics
         coefficients are restored from the *best epoch of the round* (not the final epoch). This is
@@ -1186,17 +1192,27 @@ class Trainer:
 
 
         # -----------------------------------------------------------------------------------------
-        # Run the iterations!
+        # Compute the start, stop iteration numbers.
 
         n_train      : int  = self.param_space.n_train();
         start_iter   : int  = self.restart_iter;
-        end_iter     : int  = min(self.restart_iter + self.n_iter, self.max_iter);
+
+        # Keep a boundary at the inclusive cutoff so the workflow can select one last sample.
+        # Once the next boundary would exceed the cutoff, finish training without round resets.
+        end_iter     : int  = min(start_iter + self.n_iter, self.max_iter);
+        if end_iter > self.max_greedy_iter:
+            end_iter = self.max_iter;
+
+        # Validate and report the start, end iter numbers.
         assert end_iter >= start_iter;
         LOGGER.info("Training for %d epochs (starting at %d, going to %d) with %d training parameters" % (end_iter - start_iter, start_iter, end_iter, n_train));
 
+        # -----------------------------------------------------------------------------------------
+        # Run the iterations!
+
         # Profile only the one-based configured epoch.
-        profiler_epoch: int | None = self.config.profiler_epoch
-        profile_this_round: bool = (
+        profiler_epoch      : int | None    = self.config.profiler_epoch
+        profile_this_round  : bool          = (
             profiler_epoch is not None
             and start_iter < profiler_epoch <= end_iter
         )

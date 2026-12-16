@@ -22,7 +22,9 @@ A [`Trainer`](src/HLaSDI/Trainer/Trainer.py) trains the ROM for a specified
 number of epochs. A [`Sampler`](src/HLaSDI/Sample/Sampler.py) then selects a
 testing parameter to add to the training set. The physics object supplies its
 trajectory, and the trainer starts the next round with the larger training set.
-The workflow can also continue training without adding parameters.
+Once a normal round would end after `max_greedy_iter`, the trainer continues
+that round to `max_iter` without new samples or rollout-curriculum resets.
+See [Training scripts](documentation/training.md) for the sampling boundaries.
 
 HLaSDI also provides [ODE solvers](src/HLaSDI/Utilities/),
 [scalar metric tools](documentation/utilities.md), and

@@ -79,6 +79,11 @@ class _Dynamics(torch.nn.Module):
         """Return the coefficient state without gradients."""
         return {"coefficient": self.coefficient.detach().cpu().clone()}
 
+    def load(self, state: dict[str, torch.Tensor]) -> None:
+        """Restore the coefficient selected by the base trainer's checkpoint loader."""
+        with torch.no_grad():
+            self.coefficient.copy_(state["coefficient"])
+
 
 def _skip_weak_setup(self: First_Order_Weak | Second_Order_Weak) -> None:
     """Skip test functions because this test uses no weak residuals."""
@@ -200,3 +205,35 @@ def test_latent_dynamics_step_resets_each_round_without_resetting_global_epochs(
     assert [row["epoch"] for row in rows] == [3, 4, 5, 6, 7, 8]
     checkpoint: dict = torch.load(trainer.checkpoint_path, weights_only=True)
     assert checkpoint["iteration number"] == trainer.best_epoch == 6
+
+
+@pytest.mark.parametrize(
+    "trainer_type",
+    [First_Order_Rollout, First_Order_Weak, Second_Order_Rollout, Second_Order_Weak],
+)
+def test_final_round_keeps_round_local_steps_and_restores_best_checkpoint(
+    trainer_type: type[Trainer], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run beyond n_iter without optimizer resets and keep final-round checkpoint selection."""
+    monkeypatch.setattr(First_Order_Weak, "_prepare_weak_form_data", _skip_weak_setup)
+    monkeypatch.setattr(Second_Order_Weak, "_prepare_weak_form_data", _skip_weak_setup)
+    trainer: Trainer = _trainer(trainer_type, 3, tmp_path)
+    trainer.restart_iter = 2
+    trainer.n_iter = 2
+    trainer.max_greedy_iter = 3
+    trainer.latent_dynamics.offsets = {0: 2.0, 1: 0.0, 2: 4.0, 3: 0.0, 4: 4.0, 5: 6.0}
+
+    # Warmup is longer than n_iter, so a normal round could not produce a checkpoint.
+    # The extended round must use its full length when checking eligibility.
+    trainer.train()
+
+    assert trainer.restart_iter == 8
+    assert trainer.latent_dynamics.steps_in_round == [0, 1, 2, 3, 4, 5]
+    assert trainer.best_epoch == 5
+    rows: list[dict] = [json.loads(line) for line in Path(trainer.metrics_path).read_text().splitlines()]
+    assert [row["epoch"] for row in rows] == [3, 4, 5, 6, 7, 8]
+    assert trainer.optimizer.state[trainer.encoder_decoder.scale]["step"].item() == 6
+    assert trainer.optimizer.param_groups[0]["lr"] == pytest.approx(trainer.lr)
+    assert (
+        trainer.encoder_decoder.scale.item(), trainer.latent_dynamics.coefficient.item()
+    ) == pytest.approx(trainer.latent_dynamics.states[3])

@@ -1230,10 +1230,10 @@ class BaseTrainerConfig(ConfigBase):
     # Total global training-iteration budget.
     max_iter: PositiveInt
 
-    # Number of optimizer iterations in one train/greedy-sampling round.
+    # Number of optimizer iterations in a normal greedy-sampling round.
     n_iter: PositiveInt
 
-    # Last global iteration at which greedy sampling may add new training points.
+    # Inclusive global sampling limit. A round that would end after it runs to max_iter.
     max_greedy_iter: PositiveInt
 
     # If true, normalize all generated FOM trajectories using training-data statistics.

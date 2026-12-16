@@ -43,10 +43,12 @@ class MinimalTrainer(Trainer):
         return self.encoder_decoder, self.restart_iter
 
 
-@pytest.mark.parametrize("profiler_epoch", [None, 1, 2, 3, 4])
+@pytest.mark.parametrize("profiler_epoch", [None, 1, 2, 3, 4, 5, 6])
+@pytest.mark.parametrize("max_greedy_iter", [2, 6])
 @pytest.mark.filterwarnings("ignore:Profiler won't be using warmup")
 def test_train_profiles_only_selected_global_step(
     profiler_epoch: int | None,
+    max_greedy_iter: int,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -75,21 +77,29 @@ def test_train_profiles_only_selected_global_step(
     trainer.noise_ratio = 0.0
     trainer.restart_iter = 0
     trainer.n_iter = 2
-    trainer.max_iter = 4
+    trainer.max_iter = 6
+    trainer.max_greedy_iter = max_greedy_iter
     trainer.config = SimpleNamespace(profiler_epoch=profiler_epoch)
     trainer.metrics_path = str(tmp_path / "metrics.jsonl")
     trainer.results_dir = str(tmp_path)
     trainer.encoder_decoder = object()
     trainer.rounds = []
 
-    trainer.train()
-    trainer.train()
+    while trainer.restart_iter < trainer.max_iter:
+        trainer.train()
 
-    assert trainer.restart_iter == 4
-    assert trainer.rounds == [
-        (0, 2, profiler_epoch in (1, 2)),
-        (2, 4, profiler_epoch in (3, 4)),
-    ]
+    assert trainer.restart_iter == 6
+    if max_greedy_iter == 2:
+        assert trainer.rounds == [
+            (0, 2, profiler_epoch in (1, 2)),
+            (2, 6, profiler_epoch in (3, 4, 5, 6)),
+        ]
+    else:
+        assert trainer.rounds == [
+            (0, 2, profiler_epoch in (1, 2)),
+            (2, 4, profiler_epoch in (3, 4)),
+            (4, 6, profiler_epoch in (5, 6)),
+        ]
     assert traces == ([] if profiler_epoch is None else [[f"train_step_{profiler_epoch}"]])
     summary_path = tmp_path / "HLaSDI_train_profile.txt"
     assert summary_path.exists() == (profiler_epoch is not None)
@@ -99,5 +109,5 @@ def test_train_profiles_only_selected_global_step(
         assert "round_setup" not in summary
         assert all(
             f"train_step_{step}" not in summary
-            for step in range(1, 5) if step != profiler_epoch
+            for step in range(1, 7) if step != profiler_epoch
         )
