@@ -790,10 +790,16 @@ class DampedSpringLatentDynamicsConfig(InterpolatableLatentDynamicsConfig):
     type        : Literal["spring"]
     spring      : StrongInterpolatableLatentDynamicsSettings
 
+    # How many RK4 intervals should each compiled affine block solve?
+    rk4_affine_block_size: PositiveInt
+
 
 class DampedSpringWeakLatentDynamicsConfig(InterpolatableLatentDynamicsConfig):
     type        : Literal["spring_w"]
     spring_w    : WeakLatentDynamicsSettings
+
+    # How many RK4 intervals should each compiled affine block solve?
+    rk4_affine_block_size: PositiveInt
 
 
 class SwitchSINDyLatentDynamicsConfig(InterpolatableLatentDynamicsConfig):
@@ -821,11 +827,17 @@ class SOMELatentDynamicsConfig(LatentDynamicsBaseConfig):
     type        : Literal["some"]
     some        : SOMELatentDynamicsSettings
 
+    # How many RK4 intervals should each compiled affine block solve?
+    rk4_affine_block_size: PositiveInt
+
 
 class WeakSOMELatentDynamicsConfig(LatentDynamicsBaseConfig):
     type        : Literal["some_w"]
     some        : SOMELatentDynamicsSettings
     weak        : WeakLatentDynamicsSettings
+
+    # How many RK4 intervals should each compiled affine block solve?
+    rk4_affine_block_size: PositiveInt
 
 
 LatentDynamicsConfig = Annotated[

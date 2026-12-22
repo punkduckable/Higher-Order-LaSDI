@@ -1,24 +1,24 @@
 precision:
-  cuda_matmul_allow_tf32:    false
-  cudnn_allow_tf32:          false
+  cuda_matmul_allow_tf32:    true
+  cudnn_allow_tf32:          true
 
 trainer:
   type:                     "Second_Order_Rollout"
 
   max_iter:                 50000
   n_iter:                   5000
-  max_greedy_iter:          25000
+  max_greedy_iter:          30000
 
   # If true, compute a single global mean/std from TRAINING data only, and normalize
   # all training/testing trajectories using these values.
-  normalize:                false
+  normalize:                true
   device:                   'cuda:0'
   noise_ratio:              0.0
 
   profiler_epoch:            null
 
   Second_Order_Rollout:
-    lr:                     0.0003
+    lr:                     0.0005
     gradient_clip:          10.0        # Limit the global gradient norm to this value.
 
     # p_rollout grows from p_rollout_init by dp_per_update every rollout_update_freq epochs, capped at max_p_rollout.
@@ -30,20 +30,20 @@ trainer:
 
     p_IC_rollout_init:      0.01
     IC_rollout_update_freq: 10
-    IC_dp_per_update:       0.01
+    IC_dp_per_update:       0.005
     max_p_IC_rollout:       1.0         # Maximum proportion of the time window used for IC rollout loss.
 
     warmup_epochs:          40          # Warm up the learning rate for this many epochs; do not checkpoint during warmup.
 
     loss_weights:
-      recon:                1.0
+      recon:                0.25
       chain_rule:           1.0
       rollout:              0.0
       IC_rollout:           0.5
       consistency:          1.0
 
     loss_types:
-      recon:                "MSE"
+      recon:                "MAE"
       chain_rule:           "MSE"
       rollout:              "MAE"
       IC_rollout:           "MAE"
@@ -54,9 +54,12 @@ workflow:
   restart_file:             
 
 sampler:
-  type:                     'Random'
-  Random:
-    seed:                   1234
+  type:                     'FOM_Rollout'
+  FOM_Rollout:
+    sample_test_LD:         False           # True: sample LD rollouts; False: use mean LD rollout.
+    normalized_FOM:         True            # Compute absolute errors using normalized or de-normalized values?
+    error_normalization:    none            # none | global_std | trajectory_std
+    eps:                    0.01
 
 parameter_space:
   type:                     grid
@@ -65,20 +68,20 @@ parameter_space:
       min:                  0.02
       max:                  2.0
       test_space_type:      uniform
-      sample_size:          11
+      sample_size:          13
       log_scale:            false
     - name:                 w
       min:                  0.2
       max:                  2.0
       test_space_type:      uniform
-      sample_size:          11
+      sample_size:          13
       log_scale:            false
   test_space:
     type:                   grid
   grid:
     points_per_axis:
-      alpha:                2
-      w:                    2
+      alpha:                4
+      w:                    4
 
 EncoderDecoder:
   type:                     pair
@@ -92,6 +95,7 @@ EncoderDecoder:
 
 latent_dynamics:
   type:                     some
+  rk4_affine_block_size:     8
   trainable:                true
   loss_weights: 
     LD:                     1.0
@@ -101,10 +105,10 @@ latent_dynamics:
     tail/D:                 0.01
     tail/V:                 0.01
   some:
-    n_experts_D:            16
-    n_experts_V:            12
+    n_experts_D:            40
+    n_experts_V:            40
     n_active_D:             8
-    n_active_V:             5
+    n_active_V:             8
     hidden_widths:          [64, 64]
     activations:            ['tanh', 'tanh']
     use_biases:             true 

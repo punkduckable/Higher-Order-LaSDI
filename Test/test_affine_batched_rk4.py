@@ -17,11 +17,12 @@ from HLaSDI.Utilities.SecondOrderSolvers import RK4, RK4_affine_batched
 
 
 def _some_config(
-        weak: bool, use_biases: bool
+        weak: bool, use_biases: bool, block_size: int = 8
         ) -> SOMELatentDynamicsConfig | WeakSOMELatentDynamicsConfig:
     """Build matching strong/weak SOME models with time-only gates."""
     data = {
         "type": "some_w" if weak else "some",
+        "rk4_affine_block_size": block_size,
         "trainable": True,
         "loss_weights": {
             "LD": 1.0, "coef": 1.0, "diversity/D": 1.0, "diversity/V": 1.0,
@@ -71,7 +72,7 @@ def test_affine_batched_rk4_matches_scalar_on_nonuniform_padded_windows(device: 
         y0, v0, grid.T.contiguous(), lengths,
         K.permute(1, 2, 0, 3, 4).contiguous(),
         C.permute(1, 2, 0, 3, 4).contiguous(),
-        b.permute(1, 2, 0, 3).contiguous())
+        b.permute(1, 2, 0, 3).contiguous(), block_size=8)
     assert y_batch.shape == v_batch.shape == (4, 3, 2)
     assert y_batch.dtype == v_batch.dtype == dtype
     assert y_batch.device == v_batch.device == grid.device
@@ -107,7 +108,7 @@ def test_affine_batched_rk4_gradients_match_scalar_reference(device: str) -> Non
     K = K0.expand(2, 3, 2, 2, 2).contiguous()
     C = C0.expand(2, 3, 2, 2, 2).contiguous()
     b = b0.expand(2, 3, 2, 2).contiguous()
-    y_batch, v_batch = RK4_affine_batched(y0, v0, grid.T.contiguous(), lengths, K, C, b)
+    y_batch, v_batch = RK4_affine_batched(y0, v0, grid.T.contiguous(), lengths, K, C, b, block_size=8)
     valid = (torch.arange(3, device=device)[:, None] < lengths[None, :])[..., None]
     loss_batch = ((y_batch.square() + v_batch.square()) * valid).sum()
     grads_batch = torch.autograd.grad(loss_batch, (y0, v0, K0, C0, b0))
@@ -129,9 +130,22 @@ def test_affine_batched_rk4_gradients_match_scalar_reference(device: str) -> Non
 
 @pytest.mark.parametrize("device", ["cpu", pytest.param(
     "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("block_size", [1, 3, 8, 16])
 def test_affine_batched_rk4_dense_time_dependent_coefficients_match_scalar_reference(
-        device: str) -> None:
-    """Non-symmetric stages and gradients match scalar RK4 across a chunk boundary."""
+        device: str, block_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Configured blocks preserve scalar RK4 trajectories, padding, and gradients."""
+    original_chunk = second_order_solvers._rk4_affine_chunk
+    checked_chunks: int = 0
+
+    def check_chunk(state: torch.Tensor, KC: torch.Tensor,
+                    b: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+        """Check the requested block length before evaluating each eager chunk."""
+        nonlocal checked_chunks
+        assert KC.shape[0] == b.shape[0] == factors.shape[0] == block_size
+        checked_chunks += 1
+        return original_chunk(state, KC, b, factors)
+
+    monkeypatch.setattr(second_order_solvers, "_rk4_affine_chunk", check_chunk)
     dtype = torch.float64
     grid = torch.tensor([
         [0.1, 0.17, 0.25, 0.31, 0.40, 0.48, 0.55, 0.66, 0.75, 0.82, 0.9, 1.0],
@@ -160,7 +174,10 @@ def test_affine_batched_rk4_dense_time_dependent_coefficients_match_scalar_refer
         y0, v0, grid.T.contiguous(), lengths,
         K.permute(1, 2, 0, 3, 4).contiguous(),
         C.permute(1, 2, 0, 3, 4).contiguous(),
-        b.permute(1, 2, 0, 3).contiguous())
+        b.permute(1, 2, 0, 3).contiguous(), block_size=block_size)
+    if device == "cpu":
+        n_steps: int = grid.shape[1] - 1
+        assert checked_chunks == (n_steps + block_size - 1) // block_size
 
     valid = (torch.arange(grid.shape[1], device=device)[:, None] < lengths[None, :])[..., None]
     loss_batch = ((y_batch.square() + 0.37 * v_batch.square()) * valid).sum()
@@ -194,7 +211,7 @@ def test_affine_rk4_chunk_uses_reductions_without_matrix_products() -> None:
     h = torch.tensor([0.1, 0.1, 0.1, 0.0])
     step_factors = torch.stack((h, h / 2, h.square() / 4,
                                 h.square() / 2, h.square() / 6, h / 6))
-    n_steps = second_order_solvers._RK4_AFFINE_CHUNK_SIZE
+    n_steps = 8
     KC_chunk = packed_matrix.expand(n_steps, 3, -1, -1, -1).clone().requires_grad_()
     b_chunk = bias.expand(n_steps, 3, -1, -1).clone().requires_grad_()
     factors_chunk = step_factors.expand(n_steps, -1, -1)
@@ -217,7 +234,7 @@ def test_affine_rk4_chunk_matches_classical_rk4_and_gradients(
         batch_size: int, state_size: int, dtype: torch.dtype) -> None:
     """The chunk matches independent first-order RK4 and freezes zero-step padding."""
     torch.manual_seed(19)
-    n_steps = second_order_solvers._RK4_AFFINE_CHUNK_SIZE
+    n_steps = 8
     padded_size: int = batch_size + (-batch_size) % (16 // torch.empty((), dtype=dtype).element_size())
     values = (
         torch.randn(batch_size, state_size, 1, dtype=dtype),
@@ -276,8 +293,9 @@ def test_affine_rk4_chunk_matches_classical_rk4_and_gradients(
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
 @pytest.mark.parametrize("n_steps", [8, 11])
 @pytest.mark.parametrize("batch_size", [4, 16])
+@pytest.mark.parametrize("block_size", [3, 8])
 def test_affine_batched_rk4_compiled_chunk_matches_eager(
-        n_steps: int, batch_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
+        n_steps: int, batch_size: int, block_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """Full and padded CUDA chunks preserve trajectories and gradients at the profiled B/d."""
     torch.manual_seed(21)
     device = "cuda"
@@ -299,7 +317,7 @@ def test_affine_batched_rk4_compiled_chunk_matches_eager(
     def solve() -> tuple[tuple[torch.Tensor, torch.Tensor], tuple[torch.Tensor, ...]]:
         """Run one solve with fresh leaves so both backends have independent graphs."""
         y0, v0, K, C, b = (value.detach().clone().requires_grad_() for value in values)
-        y, v = RK4_affine_batched(y0, v0, grid, lengths, K, C, b)
+        y, v = RK4_affine_batched(y0, v0, grid, lengths, K, C, b, block_size=block_size)
         gradients = torch.autograd.grad(y.square().sum() + v.square().sum(),
                                         (y0, v0, K, C, b))
         return (y, v), gradients
@@ -336,7 +354,7 @@ def test_affine_batched_rk4_chunk_factors_are_aligned(
         """Inspect the packed factors before running the eager RK4 chunk."""
         nonlocal checked_chunks
         padded_size = batch_size + (-batch_size) % 4
-        assert factors.shape == (second_order_solvers._RK4_AFFINE_CHUNK_SIZE, 6, padded_size)
+        assert factors.shape == (8, 6, padded_size)
         assert factors.is_contiguous()
         for n in range(n_steps):
             h = grid[n + 1] - grid[n]
@@ -352,7 +370,7 @@ def test_affine_batched_rk4_chunk_factors_are_aligned(
         return original_chunk(state, KC, b, factors)
 
     monkeypatch.setattr(second_order_solvers, "_rk4_affine_chunk", check_chunk)
-    RK4_affine_batched(initial, initial, grid, lengths, coefficients, coefficients, biases)
+    RK4_affine_batched(initial, initial, grid, lengths, coefficients, coefficients, biases, block_size=8)
     assert checked_chunks == 1
 
 
@@ -385,7 +403,7 @@ def test_affine_batched_rk4_stage_strides_do_not_depend_on_duration(
         matrices = torch.zeros(n_steps, 3, batch_size, state_size, state_size)
         biases = torch.zeros(n_steps, 3, batch_size, state_size)
         initial = torch.zeros(batch_size, state_size)
-        RK4_affine_batched(initial, initial, grid, lengths, matrices, matrices, biases)
+        RK4_affine_batched(initial, initial, grid, lengths, matrices, matrices, biases, block_size=8)
 
     assert checked_chunks == 4
 
@@ -412,7 +430,7 @@ def test_affine_batched_rk4_backward_chunk_strides_do_not_depend_on_duration(
         biases = torch.zeros(n_steps, 3, batch_size, state_size)
         y0 = torch.ones(batch_size, state_size, requires_grad=True)
         v0 = torch.ones(batch_size, state_size, requires_grad=True)
-        y, v = RK4_affine_batched(y0, v0, grid, lengths, matrices, matrices, biases)
+        y, v = RK4_affine_batched(y0, v0, grid, lengths, matrices, matrices, biases, block_size=8)
         windows = [torch.cat((y[:length, i], v[:length, i]), dim=1)
                    for i, length in enumerate(lengths.tolist())]
         torch.cat(windows, dim=0).square().sum().backward()
@@ -427,7 +445,7 @@ def test_affine_batched_rk4_carries_packed_state_without_boundary_copies(
     """Each chunk consumes the previous packed final frame without another copy."""
     torch.manual_seed(27)
     state_size: int = 20
-    n_steps: int = 2 * second_order_solvers._RK4_AFFINE_CHUNK_SIZE + 3
+    n_steps: int = 2 * 8 + 3
     grid: torch.Tensor = (0.02 * torch.arange(n_steps + 1))[:, None].expand(-1, batch_size)
     lengths: torch.Tensor = torch.full((batch_size,), n_steps + 1, dtype=torch.long)
     y0: torch.Tensor = torch.randn(batch_size, state_size, requires_grad=True)
@@ -451,14 +469,13 @@ def test_affine_batched_rk4_carries_packed_state_without_boundary_copies(
             assert state.data_ptr() == previous_states[-1].data_ptr()
             torch.testing.assert_close(state, previous_states[-1], rtol=0, atol=0)
         previous_states = original_chunk(state, KC, b, factors)
-        assert previous_states.shape == (second_order_solvers._RK4_AFFINE_CHUNK_SIZE,
-                                         batch_size, 2 * state_size)
+        assert previous_states.shape == (8, batch_size, 2 * state_size)
         assert previous_states.is_contiguous()
         checked_chunks += 1
         return previous_states
 
     monkeypatch.setattr(second_order_solvers, "_rk4_affine_chunk", check_chunk)
-    D, V = RK4_affine_batched(y0, v0, grid, lengths, matrices, matrices, biases)
+    D, V = RK4_affine_batched(y0, v0, grid, lengths, matrices, matrices, biases, block_size=8)
     assert checked_chunks == 3
     assert D.shape == V.shape == (n_steps + 1, batch_size, state_size)
     assert D.stride() == V.stride() == (batch_size * 2 * state_size, 2 * state_size, 1)
@@ -470,6 +487,19 @@ def test_affine_batched_rk4_carries_packed_state_without_boundary_copies(
     expected_grad_v: torch.Tensor = 2 * (grid[:, :, None] * D.detach() + V.detach()).sum(dim=0)
     torch.testing.assert_close(gradients[0], expected_grad_y, rtol=2.0e-5, atol=2.0e-6)
     torch.testing.assert_close(gradients[1], expected_grad_v, rtol=2.0e-5, atol=2.0e-6)
+
+
+@pytest.mark.parametrize("block_size", [0, -1, 1.5, True])
+def test_affine_batched_rk4_rejects_invalid_block_size(block_size: int | float) -> None:
+    """Reject invalid block lengths even when there are no intervals to solve."""
+    initial: torch.Tensor = torch.zeros(1, 1)
+    grid: torch.Tensor = torch.zeros(1, 1)
+    lengths: torch.Tensor = torch.ones(1, dtype=torch.long)
+    matrices: torch.Tensor = torch.zeros(0, 3, 1, 1, 1)
+    biases: torch.Tensor = torch.zeros(0, 3, 1, 1)
+    with pytest.raises(ValueError, match="block_size must be a positive integer"):
+        RK4_affine_batched(initial, initial, grid, lengths, matrices, matrices, biases,
+                           block_size=block_size)
 
 
 def test_affine_batched_rk4_rejects_noncontiguous_coefficients() -> None:
@@ -484,7 +514,7 @@ def test_affine_batched_rk4_rejects_noncontiguous_coefficients() -> None:
 
     with pytest.raises(ValueError, match="contiguous time-major"):
         RK4_affine_batched(initial, initial, grid, lengths,
-                           noncontiguous, noncontiguous, biases)
+                           noncontiguous, noncontiguous, biases, block_size=8)
 
 
 def test_affine_batched_rk4_rejects_invalid_ranks_with_value_error() -> None:
@@ -497,10 +527,10 @@ def test_affine_batched_rk4_rejects_invalid_ranks_with_value_error() -> None:
 
     with pytest.raises(ValueError, match="y0 and Dy0 must have matching shape"):
         RK4_affine_batched(initial[0], initial[0], grid, lengths,
-                           matrices, matrices, biases)
+                           matrices, matrices, biases, block_size=8)
     with pytest.raises(ValueError, match="t_grid must have shape"):
         RK4_affine_batched(initial, initial, grid[0, 0], lengths,
-                           matrices, matrices, biases)
+                           matrices, matrices, biases, block_size=8)
 
 
 def test_some_batched_single_frame_returns_initial_state() -> None:
@@ -518,7 +548,7 @@ def test_some_batched_single_frame_returns_initial_state() -> None:
         grid, lengths, params, reference_t0, reference_t_span, state_dtype=y0.dtype)
     assert K.shape == C.shape == (0, 3, 2, 1, 1)
     assert b.shape == (0, 3, 2, 1)
-    y, v = RK4_affine_batched(y0, v0, grid, lengths, K, C, b)
+    y, v = RK4_affine_batched(y0, v0, grid, lengths, K, C, b, block_size=8)
     assert torch.equal(y[0], y0)
     assert torch.equal(v[0], v0)
     (y.sum() + v.sum()).backward()
@@ -572,7 +602,7 @@ def test_some_batched_stage_coefficients_match_scalar_simulation_and_gradients(
     assert b.requires_grad == use_biases
     if not use_biases:
         assert torch.count_nonzero(b) == 0
-    y_batch, v_batch = RK4_affine_batched(y0, v0, grid.T.contiguous(), lengths, K, C, b)
+    y_batch, v_batch = RK4_affine_batched(y0, v0, grid.T.contiguous(), lengths, K, C, b, block_size=8)
     valid = (torch.arange(4)[:, None] < lengths[None, :])[..., None]
     loss_batch = ((y_batch.square() + v_batch.square()) * valid).sum()
     grads_batch = torch.autograd.grad(loss_batch, (y0, v0, *batched.parameters()))
@@ -623,13 +653,15 @@ def test_some_batched_cuda_forward_and_backward() -> None:
 @pytest.mark.parametrize("weak", [False, True])
 @pytest.mark.parametrize("device", ["cpu", pytest.param(
     "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("block_size", [3, 8])
 def test_some_public_simulate_preserves_variable_windows_and_dispatches_cuda(
-        weak: bool, device: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        weak: bool, device: str, block_size: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """One public call returns valid frames; only CUDA takes the padded affine path."""
     torch.manual_seed(11)
     model_type = SOME_weak if weak else SOME
-    config = _some_config(weak, True)
+    config = _some_config(weak, True, block_size)
     model = model_type(n_z=1, Uniform_t_Grid=False, n_p=1, config=config)
+    assert model.rk4_affine_block_size == block_size
     scalar = model_type(n_z=1, Uniform_t_Grid=False, n_p=1, config=config)
     scalar.load(model.export())
     model.move_parameters_to_device(device)

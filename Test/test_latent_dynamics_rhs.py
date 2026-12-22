@@ -67,6 +67,7 @@ def _sindy_w_config(trainable=True):
 def _spring_config(trainable=True):
     return DampedSpringLatentDynamicsConfig.model_validate({
         "type": "spring",
+        "rk4_affine_block_size": 8,
         "interpolator": _gp_interpolator_config(),
         "trainable": trainable,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "stab": 1.0},
@@ -77,6 +78,7 @@ def _spring_config(trainable=True):
 def _spring_w_config(trainable=True):
     return DampedSpringWeakLatentDynamicsConfig.model_validate({
         "type": "spring_w",
+        "rk4_affine_block_size": 8,
         "interpolator": _gp_interpolator_config(),
         "trainable": trainable,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "stab": 1.0},
@@ -155,6 +157,7 @@ def _some_config_with_settings(trainable=True, n_active=2, **settings):
     some_settings.update(settings)
     return SOMELatentDynamicsConfig.model_validate({
         "type": "some",
+        "rk4_affine_block_size": 8,
         "trainable": trainable,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "diversity/D": 1.0, "diversity/V": 1.0, "tail/D": 1.0, "tail/V": 1.0},
         "some": some_settings,
@@ -176,6 +179,7 @@ def _some_w_config(trainable=True, n_active=2, **settings):
     some_settings.update(settings)
     return WeakSOMELatentDynamicsConfig.model_validate({
         "type": "some_w",
+        "rk4_affine_block_size": 8,
         "trainable": trainable,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "diversity/D": 1.0, "diversity/V": 1.0, "tail/D": 1.0, "tail/V": 1.0},
         "some": some_settings,

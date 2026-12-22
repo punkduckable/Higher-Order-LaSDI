@@ -166,6 +166,7 @@ def _some_model(weak: bool) -> SOME:
     """Build small SOME experts with distinct coefficients and a time-dependent gate."""
     data: dict[str, object] = {
         "type": "some_w" if weak else "some", "trainable": True,
+        "rk4_affine_block_size": 8,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "diversity/D": 1.0,
                          "diversity/V": 1.0, "tail/D": 1.0, "tail/V": 1.0},
         "some": {

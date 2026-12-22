@@ -468,15 +468,11 @@ def RK4(f       : Callable,
 # -------------------------------------------------------------------------------------------------
 
 
-# How many RK4 steps should we batch into a single compiled chunk?
-_RK4_AFFINE_CHUNK_SIZE : int = 8;
-
-
 def _rk4_affine_chunk(
-        yv_n                : torch.Tensor,  # [B, 2d]
-        KC_chunk           : torch.Tensor,  # [8, 3, B, d, 2d]
-        b_chunk            : torch.Tensor,  # [8, 3, B, d]
-        step_factors_chunk : torch.Tensor,  # [8, 6, padded B]
+        yv_n                : torch.Tensor,     # [B, 2d]
+        KC_chunk           : torch.Tensor,      # [N, 3, B, d, 2d]
+        b_chunk            : torch.Tensor,      # [N, 3, B, d]
+        step_factors_chunk : torch.Tensor,      # [N, 6, padded B]
         ) -> torch.Tensor:
     r"""Advance a fixed-size chunk of affine RK4 intervals and retain each solved state.
 
@@ -560,13 +556,14 @@ def _rk4_affine_chunk(
 _compiled_rk4_affine_chunk = torch.compile(_rk4_affine_chunk, fullgraph = True);
 
 def RK4_affine_batched(
-        y0      : torch.Tensor,
-        Dy0     : torch.Tensor,
-        t_grid  : torch.Tensor,
-        lengths : torch.Tensor,
-        K       : torch.Tensor,
-        C       : torch.Tensor,
-        b       : torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        y0          : torch.Tensor,
+        Dy0         : torch.Tensor,
+        t_grid      : torch.Tensor,
+        lengths     : torch.Tensor,
+        K           : torch.Tensor,
+        C           : torch.Tensor,
+        b           : torch.Tensor,
+        block_size  : int) -> tuple[torch.Tensor, torch.Tensor]:
     r"""Integrate a batch of B \in \mathbb{N} affine second-order ODEs using classical RK4.
 
     For each batch item, the goal is to solve ``y''(t) = K(t) @ y(t) + C(t) @ y'(t) + b(t)`` for 
@@ -574,7 +571,7 @@ def RK4_affine_batched(
     The caller supplies K, C, and b at the start, midpoint, and end of each interval. A grid
     with T time points has T - 1 RK4 intervals.
 
-    CUDA compiles eight RK4 intervals together; CPU evaluates the same intervals eagerly.
+    CUDA compiles block_size RK4 intervals together; CPU evaluates the same blocks eagerly.
 
     Assumptions:
         - all floating point tensor inputs have the same dtype and device
@@ -611,6 +608,9 @@ def RK4_affine_batched(
     b : torch.Tensor, shape = (T - 1, 3, B, d)
         Contiguous effective affine biases with the same ordering as K.
 
+    block_size : int
+        Positive number of RK4 intervals per block. The final block is zero-padded to this size.
+
     -----------------------------------------------------------------------------------------------
     Returns
     -----------------------------------------------------------------------------------------------
@@ -623,6 +623,8 @@ def RK4_affine_batched(
     """
 
     # Checks.
+    if not isinstance(block_size, int) or isinstance(block_size, bool) or block_size < 1:
+        raise ValueError("block_size must be a positive integer");
     if y0.ndim != 2 or Dy0.shape != y0.shape:
         raise ValueError("y0 and Dy0 must have matching shape [B, d]");
     B : int = y0.shape[0];
@@ -694,27 +696,27 @@ def RK4_affine_batched(
     yv_chunks   : list[torch.Tensor] = [yv_n.unsqueeze(0)];
 
     # Loop through chunks of RK4 steps.
-    # Every invocation has the same eight-step shape, regardless of rollout duration.
+    # Every invocation has the same block_size-step shape, regardless of rollout duration.
     # Zero factors and coefficients make the final chunk's extra steps exact no-ops.
     for KC_chunk, b_chunk, factors_chunk in zip(
-            KC.split(_RK4_AFFINE_CHUNK_SIZE, dim=0),
-            b.split(_RK4_AFFINE_CHUNK_SIZE, dim=0),
-            step_factors.split(_RK4_AFFINE_CHUNK_SIZE, dim=0)):
-        #   KC_chunk.shape      = [<= _RK4_AFFINE_CHUNK_SIZE, 3, B, d, 2d]
-        #   b_chunk.shape       = [<= _RK4_AFFINE_CHUNK_SIZE, 3, B, d]
-        #   factors_chunk.shape = [<= _RK4_AFFINE_CHUNK_SIZE, 6, padded B]
+            KC.split(block_size, dim=0),
+            b.split(block_size, dim=0),
+            step_factors.split(block_size, dim=0)):
+        #   KC_chunk.shape      = [<= block_size, 3, B, d, 2d]
+        #   b_chunk.shape       = [<= block_size, 3, B, d]
+        #   factors_chunk.shape = [<= block_size, 6, padded B]
 
         # Keep compiled input shapes fixed as rollout duration changes. Otherwise a short final
-        # chunk could trigger shape-specialized recompilation. Zero-pad it to eight steps, then
+        # chunk could trigger shape-specialized recompilation. Zero-pad it to block_size steps, then
         # discard the extra output frames below.
-        n_padding : int = _RK4_AFFINE_CHUNK_SIZE - KC_chunk.shape[0];
+        n_padding : int = block_size - KC_chunk.shape[0];
         if n_padding:
             KC_chunk        = torch.cat((KC_chunk, KC_chunk.new_zeros((n_padding, 3, B, d, 2 * d))), dim=0);
             b_chunk         = torch.cat((b_chunk, b_chunk.new_zeros((n_padding, 3, B, d))), dim=0);
             factors_chunk   = torch.cat((factors_chunk, factors_chunk.new_zeros((n_padding, 6, step_factors.shape[2]))), dim=0);
 
         # Run one chunk of RK4 steps.
-        #   yv_chunk has shape [_RK4_AFFINE_CHUNK_SIZE, B, 2d].
+        #   yv_chunk has shape [block_size, B, 2d].
         yv_chunk : torch.Tensor = solve_chunk(yv_n, KC_chunk, b_chunk, factors_chunk);
 
         # Package the results.

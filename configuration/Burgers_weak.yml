@@ -124,6 +124,7 @@ latent_dynamics:
       n_restarts_optimizer: 10
       random_state:         1
   type:                     spring_w
+  rk4_affine_block_size:     8
   trainable:                true
   loss_weights: 
     LD:                     1.0

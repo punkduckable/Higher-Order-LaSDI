@@ -20,10 +20,11 @@ from HLaSDI.Schemas import DampedSpringLatentDynamicsConfig, DampedSpringWeakLat
 from HLaSDI.Utilities.SecondOrderSolvers import RK4, RK4_affine_batched
 
 
-def _spring_model(weak: bool) -> DampedSpring:
+def _spring_model(weak: bool, block_size: int = 8) -> DampedSpring:
     """Build a trainable strong/weak model with two native coefficient dictionaries."""
     data: dict[str, object] = {
         "type": "spring_w" if weak else "spring",
+        "rk4_affine_block_size": block_size,
         "trainable": True,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "stab": 1.0},
         "interpolator": {
@@ -71,10 +72,12 @@ def _spring_model(weak: bool) -> DampedSpring:
 @pytest.mark.parametrize("grid_backend", ["numpy", "tensor"])
 @pytest.mark.parametrize("device", ["cpu", pytest.param(
     "cuda", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("block_size", [3, 8])
 def test_spring_simulate_matches_scalar_values_and_gradients(
-        weak: bool, dtype: torch.dtype, grid_backend: str, device: str) -> None:
+        weak: bool, dtype: torch.dtype, grid_backend: str, device: str, block_size: int) -> None:
     """One CUDA solve matches scalar RK4 for repeated parameters and unequal windows."""
-    model: DampedSpring = _spring_model(weak)
+    model: DampedSpring = _spring_model(weak, block_size)
+    assert model.rk4_affine_block_size == block_size
     # Float64 coefficients follow the states; float32 rollouts test CPU/dtype transfers as well.
     if dtype == torch.float64:
         model.move_parameters_to_device(device)
@@ -100,6 +103,8 @@ def test_spring_simulate_matches_scalar_values_and_gradients(
             IC=[[y0[i], v0[i]] for i in range(3)], t_Grid=grids,
             params=params, time_domain=[numpy.array([])] * 3)
         assert batched_solver.call_count == (1 if device == "cuda" else 0)
+        if device == "cuda":
+            assert batched_solver.call_args.kwargs["block_size"] == block_size
         assert scalar_solver.call_count == (0 if device == "cuda" else 3)
 
     # Independent CPU solves are the reference. Coefficients stay shared between repeated rows.

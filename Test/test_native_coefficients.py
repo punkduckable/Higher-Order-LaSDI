@@ -54,6 +54,7 @@ def _sindy_config(lstsq_reg=1.0, trainable=True):
 def _spring_config(lstsq_reg=1.0, trainable=True):
     return DampedSpringLatentDynamicsConfig.model_validate({
         "type": "spring",
+        "rk4_affine_block_size": 8,
         "interpolator": _gp_interpolator_config(),
         "trainable": trainable,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "stab": 1.0},
@@ -78,6 +79,7 @@ def _sindy_w_config(test_func_type="PC-poly", trainable=True):
 def _spring_w_config(test_func_type="PC-poly", trainable=True):
     return DampedSpringWeakLatentDynamicsConfig.model_validate({
         "type": "spring_w",
+        "rk4_affine_block_size": 8,
         "interpolator": _gp_interpolator_config(),
         "trainable": trainable,
         "loss_weights": {"LD": 1.0, "coef": 1.0, "stab": 1.0},

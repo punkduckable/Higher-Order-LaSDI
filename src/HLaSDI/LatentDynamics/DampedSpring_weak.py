@@ -89,6 +89,7 @@ class DampedSpring_weak(WeakLatentDynamics, DampedSpring):
             trainable       = config.trainable,
             config          = config);
 
+        self.rk4_affine_block_size : int = config.rk4_affine_block_size;
 
         LOGGER.info("Initializing a DampedSpring_weak object with n_z = %d, Uniform_t_Grid = %s" % (
             self.n_z,

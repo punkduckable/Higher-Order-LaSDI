@@ -85,6 +85,7 @@ class SOME(LatentDynamics):
             config         = config);
 
         # Extract sub-class specific attributes.
+        self.rk4_affine_block_size : int = config.rk4_affine_block_size;
         sub : SOMELatentDynamicsSettings       = config.some;
         self.n_experts_D        : int           = sub.n_experts_D;
         self.n_experts_V        : int           = sub.n_experts_V;
@@ -769,7 +770,8 @@ class SOME(LatentDynamics):
                 lengths = lengths_tensor,
                 K       = K,
                 C       = C,
-                b       = b);
+                b       = b,
+                block_size = self.rk4_affine_block_size);
 
             # Exclude padded frames without detaching valid trajectories.
             return [[D[:length, i], V[:length, i]] for i, length in enumerate(lengths)];

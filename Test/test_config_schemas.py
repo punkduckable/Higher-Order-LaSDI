@@ -5,12 +5,12 @@ from pathlib import Path
 
 import pytest
 import yaml
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.append(SRC)
 
-from HLaSDI.Schemas import ExperimentConfig, WeakSOMELatentDynamicsConfig, validate_experiment_config
+from HLaSDI.Schemas import ExperimentConfig, LatentDynamicsConfig, WeakSOMELatentDynamicsConfig, validate_experiment_config
 
 
 CONFIGURATION_DIR: Path = Path(__file__).resolve().parent.parent / "configuration"
@@ -32,8 +32,34 @@ def test_all_configs_validate() -> None:
         assert validated.trainer.type
         assert validated.latent_dynamics.type
         assert validated.physics.type
+        if validated.latent_dynamics.type in {"spring", "spring_w", "some", "some_w"}:
+            assert validated.latent_dynamics.rk4_affine_block_size == 8
         assert validated.precision.cuda_matmul_allow_tf32 is False
         assert validated.precision.cudnn_allow_tf32 is False
+
+
+@pytest.mark.parametrize("ld_type", ["spring", "spring_w", "some", "some_w"])
+@pytest.mark.parametrize("block_size", [None, 0, -1, 2.5, 3, 8])
+def test_schema_requires_positive_rk4_affine_block_size(ld_type: str, block_size: int | float | None) -> None:
+    """Require an explicit positive block size for each batched affine RK4 model."""
+    example: str = {"spring": "Burgers.yml", "spring_w": "Burgers_weak.yml"}.get(ld_type, "WaveEquation.yml")
+    config: dict = _load_example(example)["latent_dynamics"]
+    config["type"] = ld_type
+    if ld_type == "some_w":
+        config["weak"] = {"test_func_type": "PC-poly", "test_func_width": 0.5, "overlap": 0.5}
+    if block_size is None:
+        config.pop("rk4_affine_block_size", None)
+    else:
+        config["rk4_affine_block_size"] = block_size
+
+    adapter: TypeAdapter = TypeAdapter(LatentDynamicsConfig)
+    if block_size is None or block_size <= 0 or block_size == 2.5:
+        with pytest.raises(ValidationError, match="rk4_affine_block_size"):
+            adapter.validate_python(config)
+    else:
+        validated = adapter.validate_python(config)
+        assert validated.rk4_affine_block_size == block_size
+        assert adapter.validate_python(validated.model_dump()).rk4_affine_block_size == block_size
 
 
 @pytest.mark.parametrize("field", ["precision", "cuda_matmul_allow_tf32", "cudnn_allow_tf32"])

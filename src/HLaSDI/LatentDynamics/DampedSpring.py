@@ -84,6 +84,7 @@ class DampedSpring(InterpolatableLatentDynamics):
             config          = config);
 
         # Class-specific variables.
+        self.rk4_affine_block_size : int = config.rk4_affine_block_size;
         self.lstsq_reg : float = config.spring.lstsq_reg;
         LOGGER.info("Initializing a DampedSpring object with n_z = %d, Uniform_t_Grid = %s, lstsq_reg = %s" % (self.n_z, str(self.Uniform_t_Grid), str(self.lstsq_reg)));        
         
@@ -651,7 +652,8 @@ class DampedSpring(InterpolatableLatentDynamics):
                 lengths = lengths_tensor,
                 K       = K,
                 C       = C,
-                b       = b);
+                b       = b,
+                block_size = self.rk4_affine_block_size);
 
             # Return only valid frames, with gradients through states and native coefficients.
             return [[D[:length, i], V[:length, i]] for i, length in enumerate(lengths)];

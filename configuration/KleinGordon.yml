@@ -89,6 +89,7 @@ EncoderDecoder:
 
 latent_dynamics:
   type:                     some
+  rk4_affine_block_size:     8
   trainable:                true
   loss_weights: 
     LD:                     1.0
