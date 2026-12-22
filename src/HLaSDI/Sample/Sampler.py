@@ -347,14 +347,9 @@ class Sampler:
                     float(sample_data.mean().item()), float(sample_data.std().item()),
                     float(sample_data.min().item()), float(sample_data.max().item())));
                 
-                # Use test set for normalization if available and training set is small
-                # This gives better global statistics that work for all points in parameter space
-                if len(trainer.U_Test) > 0 and len(trainer.U_Train) <= 4:
-                    LOGGER.info("Using TEST set for normalization (training set is small: %d points)" % len(trainer.U_Train));
-                    trainer.set_normalization_stats_from_test();
-                else:
-                    LOGGER.info("Using TRAINING set for normalization (%d points)" % len(trainer.U_Train));
-                    trainer.set_normalization_stats_from_training();
+                # Fit input scales from training trajectories only, regardless of set size.
+                LOGGER.info("Using TRAINING set for normalization (%d points)" % len(trainer.U_Train));
+                trainer.set_normalization_stats_from_training();
                 trainer.normalize_U_inplace(trainer.U_Train);
                 trainer.normalize_U_inplace(trainer.U_Test);
                 

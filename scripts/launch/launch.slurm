@@ -26,7 +26,7 @@
 #SBATCH --mail-type=all
 #SBATCH --cpus-per-task=1
 #SBATCH --gpus=1
-#SBATCH --time=04:00:00
+#SBATCH --time=06:00:00
 #
 # Keep SLURM's own wrapper output separate from the Python stdout/stderr logs.
 # The Python logs are written below and then moved into this run's output directory.

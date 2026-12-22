@@ -564,15 +564,15 @@ class Trainer:
         LOGGER.info("Normalization enabled (from TRAINING set). Per-IC mean/std:");
         for j in range(len(means)):
             LOGGER.info("  IC %d: mean = %.6e, std = %.6e" % (j, means[j], stds[j]));
-        LOGGER.warning("Note: Stats computed from %d training points. Consider using test set for better global statistics." % len(self.U_Train));
         return;
 
 
 
     def set_normalization_stats_from_test(self) -> None:
         """
-        Compute and store mean/std from ALL test trajectories (better global statistics).
-        This is preferred over training-only stats when training set is small (e.g., 4 corners).
+        Compute and store mean/std from testing trajectories for explicit offline analysis.
+        Do not use this method to set training normalization. Training statistics must come
+        from set_normalization_stats_from_training, regardless of the training set size.
         """
         assert self.normalization_enabled, "Normalization is disabled";
         assert len(self.U_Test) > 0, "Test set is empty!";
@@ -580,7 +580,7 @@ class Trainer:
         self.data_mean = [torch.tensor(m, dtype = torch.float32) for m in means];
         self.data_std  = [torch.tensor(s, dtype = torch.float32) for s in stds];
 
-        LOGGER.info("Normalization enabled (from TEST set - better global statistics). Per-IC mean/std:");
+        LOGGER.info("Normalization enabled (from TEST set for offline analysis). Per-IC mean/std:");
         for j in range(len(means)):
             LOGGER.info("  IC %d: mean = %.6e, std = %.6e" % (j, means[j], stds[j]));
         LOGGER.info("Stats computed from %d test points (full parameter space)." % len(self.U_Test));
